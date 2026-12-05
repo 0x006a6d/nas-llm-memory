@@ -45,7 +45,7 @@ TURN_SNIPPET_CHARS = 1500      # 1ターンあたりの最大文字数
 PROJECT_BUDGET_CHARS = 80_000  # verify 1回あたりのturnsプロンプト上限
 MEMORY_BUDGET_CHARS = 20_000   # verify 1回あたりのauto memoryプロンプト上限
 FETCH_LIMIT = 300              # 1クエリで取るturns行数
-CLAUDE_TIMEOUT = 600           # claude 1呼び出しの上限秒
+CLAUDE_TIMEOUT = 1800          # claude 1呼び出しの上限秒
 
 GIT_ENV = ["-c", "user.name=nightly-batch", "-c", "user.email=nightly@nas.local"]
 

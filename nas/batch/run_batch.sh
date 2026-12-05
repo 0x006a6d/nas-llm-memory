@@ -13,6 +13,15 @@ if [ -d "$HOME/.nvm/versions/node" ]; then
     [ -n "$NODE_BIN" ] && export PATH="$NODE_BIN:$PATH"
 fi
 
+# claude CLI の認証: 長期トークン(claude setup-token で発行)をファイルから環境変数へ渡す。
+# 対話ログインの資格情報は期限が来ると更新できず、無人のバッチが全部失敗する(2026-11-04〜12-05)。
+# ファイルが無ければ何もしない(従来どおりログイン済みの資格情報を使う)。
+CLAUDE_TOKEN_FILE="${CLAUDE_TOKEN_FILE:-/volume2/claude-system/batch/secrets/claude_oauth_token}"
+if [ -r "$CLAUDE_TOKEN_FILE" ]; then
+    CLAUDE_CODE_OAUTH_TOKEN=$(tr -d " \r\n" < "$CLAUDE_TOKEN_FILE")
+    [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN
+fi
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd) || exit 1
 NAME="$1"
 shift
