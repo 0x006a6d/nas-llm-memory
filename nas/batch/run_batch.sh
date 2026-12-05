@@ -18,8 +18,9 @@ fi
 # ファイルが無ければ何もしない(従来どおりログイン済みの資格情報を使う)。
 CLAUDE_TOKEN_FILE="${CLAUDE_TOKEN_FILE:-/volume2/claude-system/batch/secrets/claude_oauth_token}"
 if [ -r "$CLAUDE_TOKEN_FILE" ]; then
-    CLAUDE_CODE_OAUTH_TOKEN=$(tr -d " \r\n" < "$CLAUDE_TOKEN_FILE")
-    [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN
+    CLAUDE_TOKEN_VALUE=$(tr -d " \r\n" < "$CLAUDE_TOKEN_FILE")
+    [ -n "$CLAUDE_TOKEN_VALUE" ] && export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_TOKEN_VALUE"
+    unset CLAUDE_TOKEN_VALUE
 fi
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd) || exit 1

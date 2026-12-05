@@ -5,6 +5,17 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.4.3] - 2026-12-06
+
+### 夜間バッチ: claude の認証を長期トークンで渡し、1呼び出しの上限を 1800 秒にする
+
+nightly.sh と run_batch.sh が、`claude setup-token` で発行した長期トークンをファイル
+(既定は batch/secrets/claude_oauth_token、`CLAUDE_TOKEN_FILE` で変更可)から読み、
+`CLAUDE_CODE_OAUTH_TOKEN` として渡す。ファイルが無いか空のときは何もしない。
+対話ログインの資格情報が期限切れで更新できなくなり、無人のバッチの呼び出しが全部失敗していた。
+nightly.py の `CLAUDE_TIMEOUT` は 600 秒から 1800 秒にした。事実の多いプロジェクトの索引生成が
+1回に約10分かかり、時間切れでその回の追加分が取り消されていた。
+
 ## [v0.4.2] - 2026-11-25
 
 ### skills: wezterm-tmux を wezterm-herdr に改名
