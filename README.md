@@ -121,6 +121,7 @@ OpenAI Codex CLI のセッションも同じ経路に載る (`docs` の追補設
 - 収集 — sender が `~/.codex/sessions/**/rollout-*.jsonl` を走査し、未送信分をスプールに包んで送る (hook 不要。mtime 5 分未満の書きかけは次回に回す)。rollout は append-only なので**増分送信**: 送信済み行数を `~/.claude-spool/codex-sent.jsonl` に記録し、新しい完全行だけを `line_offset` 付き・8MB チャンクで送る。常駐セッションの巨大 rollout (実測 100MB 級) を成長のたびに全量再送しない
 - 蒸留 — ingest が rollout を `agent='codex'` の turns に正規化 (role は user/assistant/tool へ写像、reasoning は暗号化のため対象外、ID は行番号から決定的に生成 = 再送で重複しない)。夜間バッチはエージェントを問わず同じ facts 層に蒸留する
 - 配布 — sender が general index を `~/.codex/AGENTS.md` のマーカー区切り管理セクション (`nas-memory:begin/end`) に展開する。手書き本文には触れない
+- agy (Antigravity CLI) への配布 — 同じ general index を `~/.gemini/config/AGENTS.md` と `~/.gemini/config/GEMINI.md` の管理セクションに分けて展開する (agy は1ファイルを 24,000 バイトで切り捨てるため)。`~/.gemini/config` が無い端末では何もしない
 - 制約 — プロジェクト単位の注入は未実装。codex 0.144.1 は `<project>/.codex/AGENTS.md` を読まず (実機検証)、commit 対象の AGENTS.md 本体へ index を展開すると記憶がリポジトリに漏れるため
 
 ## opencode 対応

@@ -452,6 +452,11 @@ def main():
     try:
         if agents_sync is not None:
             agents_sync.update_global_agents(CONFIG_DIR)
+            # agy向けの失敗は、後ろのプロジェクト同期を止めない
+            try:
+                agents_sync.update_global_agy(CONFIG_DIR)
+            except Exception:
+                pass
             agents_sync.update_project_agents(CONFIG_DIR)
     except Exception:
         pass

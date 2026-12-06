@@ -5,6 +5,17 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.5.0] - 2026-12-06
+
+### agents_sync: general index を agy (Antigravity CLI) にも配る
+
+sender が general index を `~/.gemini/config/AGENTS.md` と `~/.gemini/config/GEMINI.md` の
+管理セクションに分けて展開する。agy は1ファイルを 24,000 バイトで切り捨てるため、
+`## ` 見出しの境目のうち両方が上限に収まり前半が最も大きくなる所で分ける。上限は手書き本文を
+含めた大きさで判定し、収まる境目が無いときは警告を出す。index が小さくなって片方が不要に
+なったら、その管理セクションを取り除く。`~/.gemini/config` が無い端末では何もしない。
+agy 向けの失敗はプロジェクト側の同期を止めない。
+
 ## [v0.4.3] - 2026-12-06
 
 ### 夜間バッチ: claude の認証を長期トークンで渡し、1呼び出しの上限を 1800 秒にする

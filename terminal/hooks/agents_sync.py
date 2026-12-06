@@ -5,6 +5,9 @@ Codexには@import構文が無いため、マーカーで区切った管理セ�
 管理セクション外の手書き本文には触れない。
 
 - グローバル(§3.1): ~/.codex/AGENTS.md の管理セクションに memory/general/index.md を展開
+- agy(Antigravity CLI): ~/.gemini/config/AGENTS.md と GEMINI.md の管理セクションに
+  memory/general/index.md を2つに分けて展開する。agyは1ファイルを24,000バイトで
+  切り捨てるため(1.5.25で実測)、`## `見出しの境目で分ける
 - プロジェクト(§3.2): 登録済みプロジェクトに AGENTS.override.md を生成する。
   内容は「手書きAGENTS.md全文 + 管理セクション(memory/<key>/index.md)」。
   codex 0.144.1 は <project>/.codex/AGENTS.md を読まず、AGENTS.override.md が
@@ -31,6 +34,8 @@ GEN_NOTE = "<!-- agents_sync生成(AGENTS.md + memory index)。編集はAGENTS.m
 REGISTRY = Path.home() / ".claude-spool" / "codex-projects.json"
 # Codexのproject_doc_max_bytes既定(32KiB)。結合後の合計で打ち切られる(追補§3.3)
 OVERRIDE_MAX_BYTES = 32 * 1024
+# agyが1ファイルを切り捨てる大きさ(1.5.25で実測: 25,000B強のファイルは末尾が届かない)
+AGY_MAX_BYTES = 24_000
 
 
 def update_global_agents(config_dir) -> bool:
@@ -48,8 +53,11 @@ def update_global_agents(config_dir) -> bool:
         return False
     section = f"{BEGIN}\n{index.read_text(encoding='utf-8').strip()}\n{END}"
 
-    target = codex_dir / "AGENTS.md"
-    current = target.read_text(encoding="utf-8") if target.exists() else ""
+    return _write_section(codex_dir / "AGENTS.md", section)
+
+
+def _compose(current: str, section: str) -> str:
+    """currentの管理セクションをsectionに置き換えた全文を返す。"""
     # 最後のBEGINと対応するENDのペアだけを置き換える:
     # 手書き本文に孤立したBEGINが紛れていても、その後方の本文を巻き込まない
     b = current.rfind(BEGIN)
@@ -59,12 +67,99 @@ def update_global_agents(config_dir) -> bool:
     else:
         # 管理セクションが無ければ手書き本文の末尾に追加(本文は保持)
         new = (current.rstrip() + "\n\n" if current.strip() else "") + section + "\n"
+    return new
+
+
+def _write_section(target: Path, section: str):
+    """targetの管理セクションをsectionに置き換える。書き換えたらTrue、同じならFalse。"""
+    current = target.read_text(encoding="utf-8") if target.exists() else ""
+    new = _compose(current, section)
     if new == current:
         return False
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_text(new, encoding="utf-8")
     tmp.rename(target)
     return True
+
+
+def _remove_section(target: Path) -> bool:
+    """targetの管理セクションを取り除く(手書き本文は保持)。書き換えたらTrue。
+
+    手書き本文が無ければファイルごと消す。
+    """
+    if not target.exists():
+        return False
+    current = target.read_text(encoding="utf-8")
+    b = current.rfind(BEGIN)
+    e = current.find(END, b) if b != -1 else -1
+    if b == -1 or e == -1:
+        return False
+    # 手書き本文は字下げや空行も含めてそのまま残す
+    rest = current[:b] + current[e + len(END):]
+    if not rest.strip():
+        target.unlink()
+        return True
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(rest, encoding="utf-8")
+    tmp.rename(target)
+    return True
+
+
+def _split_for_agy(text: str, cap_head: int, cap_tail: int):
+    """indexを`## `見出しの境目で前半・後半に分ける。
+
+    前半がcap_head、後半がcap_tailバイトに収まる境目のうち、前半が最も大きく
+    なるものを選ぶ。全体がcap_headに収まるなら分けない。
+    境目には先頭(全体を後半へ)と末尾(全体を前半へ)も含める。
+    収まる境目が無ければ、はみ出しが最も小さくなる境目にする(呼び出し側が警告する)。
+    """
+    size = lambda t: len(t.encode("utf-8"))
+    if size(text) <= cap_head:
+        return text, ""
+    cuts = [0] + [m.start() + 1 for m in re.finditer(r"\n## ", text)] + [len(text)]
+    fits = [c for c in cuts if size(text[:c]) <= cap_head and size(text[c:]) <= cap_tail]
+    if fits:
+        c = max(fits)
+    else:
+        c = min(cuts, key=lambda c: max(size(text[:c]) - cap_head, size(text[c:]) - cap_tail))
+    return text[:c], text[c:]
+
+
+def update_global_agy(config_dir) -> bool:
+    """memory/general/index.md を agy のグローバル指示ファイル2つへ分けて展開する。
+
+    書き換えたらTrue。agy未使用端末(~/.gemini/configが無い)では何もしない。
+    agy 1.5.25 がグローバルで読むのは ~/.gemini/config/AGENTS.md と GEMINI.md で、
+    ~/.gemini 直下の同名ファイルは読まない(実測)。
+    """
+    agy_dir = Path.home() / ".gemini" / "config"
+    if not agy_dir.is_dir():
+        return False
+    index = Path(config_dir) / "memory" / "general" / "index.md"
+    if not index.exists():
+        return False
+    targets = (agy_dir / "AGENTS.md", agy_dir / "GEMINI.md")
+    # 各ファイルに書ける大きさ: 上限から、中身が空の管理セクションを実際に書いたときの
+    # 全文の大きさ(手書き本文+区切り行+改行)を引く。書く前と後で同じ値になる
+    caps = []
+    for t in targets:
+        current = t.read_text(encoding="utf-8") if t.exists() else ""
+        caps.append(AGY_MAX_BYTES - len(_compose(current, f"{BEGIN}\n\n{END}").encode("utf-8")))
+    head, tail = _split_for_agy(index.read_text(encoding="utf-8").strip(), *caps)
+    changed = False
+    for target, part in zip(targets, (head, tail)):
+        if not part.strip():
+            # 配る中身が無くなった側は、前回の管理セクションを残さない
+            if _remove_section(target):
+                changed = True
+            continue
+        if _write_section(target, f"{BEGIN}\n{part.strip()}\n{END}"):
+            changed = True
+        n = len(target.read_bytes())
+        if n > AGY_MAX_BYTES:
+            print(f"agents_sync: WARN {target} が{AGY_MAX_BYTES}Bを超過({n}B)。"
+                  "agy側で末尾が切り捨てられる", file=sys.stderr)
+    return changed
 
 
 # ---------------------------------------------------------------- プロジェクト(§3.2)
@@ -236,6 +331,10 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "sync"
     if cmd == "sync" and len(sys.argv) <= 2:
         update_global_agents(config_dir)
+        try:
+            update_global_agy(config_dir)
+        except Exception as e:
+            print(f"agents_sync: WARN agy向けの配布に失敗: {e}", file=sys.stderr)
         n = update_project_agents(config_dir)
         print(f"同期完了(プロジェクト更新: {n}件)")
     elif cmd == "register" and len(sys.argv) == 3:
