@@ -405,7 +405,21 @@ def spool_opencode():
         tmp.rename(state_path)
 
 
+def register_agy_bridge(wait=10):
+    """agy にフックの橋渡しを登録する (agy の設定フォルダがある端末だけ)。
+
+    失敗しても、設定の置き場が応答しなくても (wait 秒で待つのをやめる)、送信は続ける。
+    """
+    try:
+        import agy_hook_bridge
+        return agy_hook_bridge.register_within(wait)
+    except Exception:
+        return "skipped"
+
+
 def main():
+    # この端末だけで済む登録。送信の設定や証明書が揃っていなくても行う
+    register_agy_bridge()
     if not CONFIG.exists():
         return
     cfg = json.loads(CONFIG.read_text())

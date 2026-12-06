@@ -5,6 +5,23 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.6.0] - 2026-12-06
+
+### agy (Antigravity CLI) で Claude Code 用のフックを動かす
+
+`terminal/hooks/agy_hook_bridge.py` を足した。agy のツール前 (PreToolUse) と終了時 (Stop) のフックから
+呼ばれ、`~/.claude/settings.json` と作業フォルダの `.claude/settings*.json` に書いた Claude Code の
+command フックを、入力 (道具の名前と引数、会話の記録) を Claude Code の形に直して動かし、結果を agy の
+判定 (deny / force_ask / auto_approve / allow、Stop は continue) に戻す。フックを足すたびに agy 側の
+設定を書き換える必要はない。agy の打ち切り (90 秒) より前に答えを返すよう、フックごとの時間・出力の
+上限を設け、期限の後に届いた結果では許可しない。入力の書き換え (updatedInput) は同じ結果にできない
+ので止める。追記 (Append) とサンドボックスの外での実行 (BypassSandbox) では、フックの許可で確認を
+省かない。終了時に Python がスクリプトを開けずに返した終了コード 2 は起動の失敗として無視し、
+ツール前は Claude Code と同じく止める。
+
+sender は実行のたびに、この橋渡しを `~/.gemini/config/hooks.json` に登録する (登録済みなら何もしない。
+送信の設定が無い端末でも行う)。agy の設定は端末ごとなので、端末ごとに登録される。
+
 ## [v0.5.0] - 2026-12-06
 
 ### agents_sync: general index を agy (Antigravity CLI) にも配る
