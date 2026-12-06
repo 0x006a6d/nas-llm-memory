@@ -16,6 +16,15 @@ sender が general index を `~/.gemini/config/AGENTS.md` と `~/.gemini/config/
 なったら、その管理セクションを取り除く。`~/.gemini/config` が無い端末では何もしない。
 agy 向けの失敗はプロジェクト側の同期を止めない。
 
+## [v0.4.4] - 2026-12-06
+
+### skills: coderabbit-release に別ペインでの /code-review を加え、CodeRabbit も別ペインで流す
+
+push 前のレビューを、CodeRabbit CLI と Claude Code の /code-review の二本にした。どちらも agentctl で
+出した別ペインで流し、両方の指摘が 0 件になるまで修正と再レビューを繰り返す。CodeRabbit は結果を
+ファイルにも書かせて読み、再レビューには --fresh を付ける。/code-review はペインの中で背景の
+エージェントとして動くので、完了は画面の表示とペインの状態で見分ける。tmux の外では止まって伝える。
+
 ## [v0.4.3] - 2026-12-06
 
 ### 夜間バッチ: claude の認証を長期トークンで渡し、1呼び出しの上限を 1800 秒にする
