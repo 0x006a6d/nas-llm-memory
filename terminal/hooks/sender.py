@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -38,6 +39,8 @@ CODEX_MIN_AGE = 300   # 書きかけrollout回避: mtimeが5分以上前のみ�
 CODEX_CHUNK_BYTES = 8_000_000  # 1ペイロードに含める行データの上限(巨大rolloutを分割)
 OPENCODE_MIN_AGE = 300  # 書きかけ応答回避: 最終更新が5分以上前のmessageのみ送る
 OPENCODE_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるmessage行の上限(初回走査の分割)
+AGY_MIN_AGE = 300  # 会話の途中回避: mtimeが5分以上前の会話記録のみ送る
+AGY_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるstep行の上限
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -405,6 +408,303 @@ def spool_opencode():
         tmp.rename(state_path)
 
 
+def _varint(buf: bytes, pos: int):
+    """protobuf の varint を読む。(値, 次の位置) を返す。"""
+    value = shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        value |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return value, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint too long")
+
+
+# 会話DBの外側のフィールド25(起動のしかた)。Codex の originator(codex-tui / codex_exec)に当たる
+_AGY_LAUNCH = {1: "interactive", 2: "print"}
+# % の後ろが16進の2桁でない(unquote はそのまま残す)
+_AGY_BAD_PERCENT = re.compile(rb"%(?![0-9A-Fa-f]{2})")
+
+
+def _agy_workspaces(db: Path):
+    """agy の会話DB(conversations/<id>.db)に登録された作業フォルダを全部読む。
+
+    trajectory_metadata_blob(protobuf)の先頭に「外側のフィールド1 → 内側のフィールド1 →
+    file:/// の文字列」が作業フォルダの数だけ並ぶ(--add-dir で足すと名前順に並び、
+    どれが起動したフォルダかの印は無い)。外側のフィールド25は起動のしかたで、
+    1 = 対話、2 = -p (ほかのエージェントからの呼び出しを含む)。
+    (重複を除いた一覧, 確定したか, 起動のしかた) を返す。起動のしかたは
+    "interactive" / "print"、印が無いか知らない値なら None。
+    DB が無い・行が無い・ロック中・壊れて見えるときは、後で読めるかもしれないので
+    (None, False, None)。会話記録を読む前に呼ぶので、次の回に試しても DB を開くだけで済む。
+    file:/// 以外の作業フォルダがある・読めない形のときは ([], True, None)(何度読んでも同じ)。
+    フォルダは . や .. を畳んだ書き方にする(除外の照合は文字列の前方一致のため)。
+    """
+    if not db.is_file():
+        return None, False, None
+    try:
+        uri = "file:" + urllib.parse.quote(str(db)) + "?mode=ro"
+        # ロック待ちは短くする(この走査が終わるまで他の pending も送られない)
+        con = sqlite3.connect(uri, uri=True, timeout=1)
+        try:
+            row = con.execute("SELECT data FROM trajectory_metadata_blob").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None, False, None   # ロック中・書き込み途中・壊れて見える: 次の回に試す
+    if not row or not row[0]:
+        return None, False, None   # まだ書かれていない: 次の回に試す
+    blob = row[0]
+    if not isinstance(blob, bytes):
+        return [], True, None
+    paths = []
+    launch = None
+    pos = 0
+    try:
+        # 外側を全部 protobuf として読む(作業フォルダの間に別のフィールドが入っても拾う)
+        while pos < len(blob):
+            tag, pos = _varint(blob, pos)
+            field, wire = tag >> 3, tag & 7
+            if field == 1 and wire != 2:
+                return [], True, None   # 作業フォルダの位置に別の形の値: 全部は読めない
+            if wire == 0:
+                value, pos = _varint(blob, pos)
+                if field == 25:
+                    launch = _AGY_LAUNCH.get(value)
+            elif wire == 1:
+                pos += 8
+            elif wire == 5:
+                pos += 4
+            elif wire == 2:
+                size, pos = _varint(blob, pos)
+                end = pos + size
+                if end > len(blob):
+                    return [], True, None
+                if field == 1:
+                    uri = _agy_field1_string(blob[pos:end])
+                    if uri is None or not uri.startswith(b"file:///") \
+                            or _AGY_BAD_PERCENT.search(uri):
+                        return [], True, None   # %ZZ のような書き方は URI として成り立たない
+                    path = urllib.parse.unquote(uri[len(b"file://"):].decode("utf-8"),
+                                                errors="strict")
+                    if "\x00" in path:
+                        return [], True, None   # %00: フォルダの名前として成り立たない
+                    path = os.path.normpath(path)
+                    if path.startswith("//"):
+                        path = "/" + path.lstrip("/")   # normpath は先頭の // を残す
+                    if path not in paths:
+                        paths.append(path)
+                pos = end
+            else:
+                return [], True, None
+            if pos > len(blob):
+                return [], True, None
+    except (IndexError, ValueError, UnicodeDecodeError):
+        return [], True, None
+    return paths, True, launch
+
+
+def _agy_field1_string(msg: bytes):
+    """protobuf のメッセージから、フィールド1の文字列を取り出す。
+
+    メッセージの終わりまで読み、途中で切れたフィールドやフィールド1に文字列でない値が
+    あれば None(フィールド1が無くても None)。
+    """
+    found = None
+    pos = 0
+    while pos < len(msg):
+        tag, pos = _varint(msg, pos)
+        field, wire = tag >> 3, tag & 7
+        if field == 1 and wire != 2:
+            return None   # 文字列の位置に別の形の値
+        if wire == 0:
+            _, pos = _varint(msg, pos)
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        elif wire == 2:
+            size, pos = _varint(msg, pos)
+            if pos + size > len(msg):
+                return None
+            if field == 1 and found is None:
+                found = msg[pos:pos + size]
+            pos += size
+        else:
+            return None
+        if pos > len(msg):
+            return None
+    return found
+
+
+def _agy_resolve_workspace(db: Path):
+    """会話のプロジェクトにするフォルダを (フォルダ, 確定したか, 起動のしかた) で返す。
+
+    作業フォルダ(会話DB。作ったときに決まり、再開しても、会話の中で cd しても
+    変わらない)が1つならそれ。Claude Code の cwd、Codex の開始時の cwd に当たる。
+    --add-dir で登録済みのフォルダに別のフォルダを足した会話は、どれが起動した
+    フォルダか分からず除外判定ができないので送らない (None, True, …)。
+    次の回に決まるかもしれないときは (None, False, None)。
+    """
+    paths, settled, launch = _agy_workspaces(db)
+    if not settled:
+        return None, False, None
+    return (paths[0] if len(paths) == 1 else None), True, launch
+
+
+def spool_agy():
+    """agy (Antigravity CLI) の会話の走査。
+
+    会話ごとに ~/.gemini/antigravity-cli/brain/<会話ID>/.system_generated/logs/
+    transcript_full.jsonl があり、1行 = 1 step (step_index は 0 からの行番号と一致)。
+    Codex と同じく、送信済み行数を agy-sent.jsonl に記録し、mtime が5分以上前の
+    ファイルの新しい完全行だけを line_offset 付きで送る。既存の行は書き換わらない
+    (裏で動かしたコマンドの step は RUNNING のまま残り、結果は後の SYSTEM_MESSAGE の
+    step として追記される)ので、status では待たない。プロジェクトと除外は会話DBの作業フォルダ
+    (Claude Code の cwd に当たる)で決め、それが1つに決まらない会話は送らない(fail-closed)。
+    """
+    if exclude is None:
+        return  # 除外判定なしで新規収集経路を動かさない(fail-closed)
+    root = Path.home() / ".gemini" / "antigravity-cli"
+    brain = root / "brain"
+    if not brain.is_dir():
+        return  # agy未使用端末
+    state_path = SPOOL / "agy-sent.jsonl"
+    state = {}
+    if state_path.exists():
+        for line in state_path.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+                state[r["path"]] = (r["size"], r["mtime"], r["lines"])
+            except Exception:
+                pass
+
+    excludes = exclude.load_entries(CONFIG_DIR / "sync-exclude.txt")
+    device = socket.gethostname()
+    pending = SPOOL / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    changed = False
+
+    for f in sorted(brain.glob("*/.system_generated/logs/transcript_full.jsonl")):
+        conv_id = f.parents[2].name
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        if now - st.st_mtime < AGY_MIN_AGE:
+            continue  # 会話の途中の可能性: 次回以降に回す
+        sig = (st.st_size, int(st.st_mtime))
+        prev = state.get(str(f))
+        if prev and (prev[0], prev[1]) == sig:
+            continue
+        sent_lines = prev[2] if prev and st.st_size >= prev[0] else 0
+        # 会話記録を読む前にフォルダを決める(決まらない会話を毎回全部読まない)
+        cwd, settled, launch = _agy_resolve_workspace(
+            root / "conversations" / f"{conv_id}.db")
+        if not cwd:
+            # フォルダが決まらないと除外判定ができない: 送らない。決まらないと
+            # 確定したときだけ、送信済み行数は据え置いたまま大きさと時刻を記録し、
+            # ファイルが変わるまで読み直さない。一時的な失敗なら記録せず次の回に試す
+            if settled:
+                state[str(f)] = (sig[0], sig[1], sent_lines)
+                changed = True
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+            st2 = f.stat()
+        except Exception:
+            continue
+        if (st2.st_size, st2.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            continue  # 読んでいる間に書き足された: 次の回に回す
+        # 改行だけで分ける(splitlines は本文中の U+2028 でも切る)。最後の要素は
+        # 改行で終わっていれば空。終わっていない行は、5分以上止まったファイルで
+        # JSON として読めるなら書き終わった行として送る(落とすと二度と送られない)
+        parts = text.split("\n")
+        full_lines = parts[:-1]
+        if parts[-1].strip():
+            try:
+                json.loads(parts[-1])
+                full_lines.append(parts[-1])
+            except (ValueError, RecursionError):   # 入れ子が深すぎる行も読めない行とみる
+                pass  # 書きかけ: 送らない。サイズが変われば次回読み直す
+        remote = _git_remote(cwd) if cwd and Path(cwd).is_dir() else None
+        if not exclude.is_excluded(
+                excludes,
+                project_key=exclude.normalize_project_key(remote, cwd, device),
+                project_dir=cwd):
+            # チャンクに PLANNER_RESPONSE が無いときのため、送信済み範囲の最新モデルを同梱する
+            ctx_model = None
+
+            def _track_model(lines_range):
+                nonlocal ctx_model
+                for ln in lines_range:
+                    if '"model"' not in ln:
+                        continue
+                    try:
+                        m = json.loads(ln).get("model")
+                    except Exception:
+                        continue
+                    # parser と同じく、NUL を含まず UTF-8 で書ける文字列だけ引き継ぐ
+                    # (NUL は jsonb に入らず、書けない値は後のチャンクの書き込みを止める)
+                    if isinstance(m, str) and m and "\x00" not in m:
+                        try:
+                            m.encode("utf-8")   # 単独のサロゲートは書けない
+                        except UnicodeEncodeError:
+                            continue
+                        ctx_model = m
+
+            _track_model(full_lines[:sent_lines])
+            start = sent_lines
+            while start < len(full_lines):
+                i, acc = start, 0
+                while i < len(full_lines):
+                    b = len(full_lines[i].encode("utf-8")) + 1
+                    if i > start and acc + b > AGY_CHUNK_BYTES:
+                        break
+                    acc += b
+                    i += 1
+                event_id = "agy-" + hashlib.sha1(
+                    f"{device}:{f}:{start}:{sig[0]}:{sig[1]}".encode()).hexdigest()
+                payload = json.dumps({
+                    "device": device,
+                    "kind": "transcript",
+                    "agent": "agy",
+                    "event_id": event_id,
+                    "session_id": conv_id,
+                    "line_offset": start,
+                    "context_model": ctx_model,
+                    "project_dir": cwd,
+                    "git_remote_url": remote,
+                    "git_branch": None,
+                    "transcript": "\n".join(full_lines[start:i]),
+                    "client_version": None,
+                    "captured_at": _iso(now),
+                    # 起動のしかた(interactive / print)。-p は他のエージェントからの呼び出しを含む
+                    "originator": launch,
+                }, ensure_ascii=False)
+                # 送信ループはファイル名の順に送るので、同じ会話のチャンクが
+                # 行の順に届くよう、名前に会話IDと開始行を入れる(event_id は変えない)
+                name = f"agy-{conv_id}-{start:09d}-{event_id}"
+                tmp = pending / (name + ".json.tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                tmp.rename(pending / (name + ".json"))
+                _track_model(full_lines[start:i])
+                start = i
+        # 除外分も走査済みとして記録(毎回読み直さない)
+        state[str(f)] = (sig[0], sig[1], len(full_lines))
+        changed = True
+
+    if changed:
+        tmp = state_path.with_name(state_path.name + ".tmp")
+        tmp.write_text("\n".join(
+            json.dumps({"path": p, "size": s, "mtime": m, "lines": n}, ensure_ascii=False)
+            for p, (s, m, n) in sorted(state.items())) + "\n", encoding="utf-8")
+        tmp.rename(state_path)
+
+
 def register_agy_bridge(wait=10):
     """agy にフックの橋渡しを登録する (agy の設定フォルダがある端末だけ)。
 
@@ -452,13 +752,17 @@ def main():
     except OSError:
         return  # 既に別のsenderが動いている
 
-    # Codex rollout・opencode DBの走査(失敗しても通常送信は続ける)
+    # Codex rollout・opencode DB・agy 会話記録の走査(失敗しても通常送信は続ける)
     try:
         spool_codex()
     except Exception:
         pass
     try:
         spool_opencode()
+    except Exception:
+        pass
+    try:
+        spool_agy()
     except Exception:
         pass
     # indexの配布(Codex追補§3): general→~/.codex/AGENTS.md、

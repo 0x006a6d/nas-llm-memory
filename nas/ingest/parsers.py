@@ -6,9 +6,11 @@ NAS外でもそのままテストできる。
 - parse_transcript      : Claude Code のセッションJSONL
 - parse_codex_rollout   : Codex CLI の rollout JSONL(role正規化・決定的ID)
 - parse_opencode        : opencode の SQLite を sender が JSONL 化したもの
+- parse_agy             : agy (Antigravity CLI) の transcript_full.jsonl
 """
 import datetime
 import json
+import re
 
 from exclude import normalize_project_key
 
@@ -331,5 +333,175 @@ def parse_opencode(payload: dict, payload_id: int) -> list[dict]:
             "payload_id": payload_id,
             "agent": "opencode",
             "originator": message.get("agent") or payload.get("originator"),
+        })
+    return rows
+
+
+# ---------------------------------------------------------------- agy
+
+def _agy_text(value) -> str:
+    """文字列でない値で1チャンクごと解析が止まらないよう、文字列に直す。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+# 見出しの形: 前置きの文、空行、<SYSTEM_MESSAGE> だけの行、[Message] ... sender=... の行
+_AGY_SENDER = re.compile(
+    r"\[Message\] timestamp=\S+ sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{12})(/task-\d+)?(?=\s)")
+
+
+def _agy_system_role(content: str) -> str:
+    """SYSTEM_MESSAGE の送り主から role を決める。形に合わなければ system。
+
+    見るのは最初の <SYSTEM_MESSAGE> の行の直後の見出しだけ(本文に引用された
+    [Message] の行では決めない)。
+    """
+    lines = content.split("\n")
+    try:
+        i = [x.strip() for x in lines].index("<SYSTEM_MESSAGE>")
+    except ValueError:
+        return "system"
+    m = _AGY_SENDER.match(lines[i + 1]) if i + 1 < len(lines) else None
+    # 裏で動かしたコマンドの結果(sender=<会話ID>/task-N)だけ tool。会話IDだけの送り主は
+    # 親の会話からサブエージェントへの指示なので、本人の発言にも agy の発言にもしない
+    return "tool" if m and m.group(2) else "system"
+
+
+# agy は本人の入力を <USER_REQUEST> で包み、時刻(ADDITIONAL_METADATA)や設定の変更
+# (USER_SETTINGS_CHANGE)を書き足す。agy_hook_bridge.py と同じ形で中身だけ取り出す
+_AGY_USER_REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.S)
+
+
+def _agy_ts(value):
+    """ISO8601 として読める時刻を、Postgres が必ず読める形に書き直して返す。
+
+    読めない値1つでチャンクの挿入が全部戻らないよう、読めなければ None。
+    (fromisoformat は 'T' 以外の区切りも受けるので、元の文字列はそのまま渡さない)
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            # 時差は UTC に直す(Postgres は ±15:59 を超える時差を受けない)
+            dt = dt.astimezone(datetime.timezone.utc)
+        return dt.isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
+def _agy_model(value):
+    """モデル名として保存できる値だけ返す(NUL や単独のサロゲートは Postgres に入らない)。"""
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def parse_agy(payload: dict, payload_id: int) -> list[dict]:
+    """agy (Antigravity CLI) の transcript_full.jsonl をturns行のリストへ。
+
+    1行 = 1 step。sender は新しい行だけを line_offset 付きで送る。
+    - USER_INPUT → user (source が USER_EXPLICIT のときだけ。それ以外は system)、
+      PLANNER_RESPONSE → assistant (本文と道具の呼び出し。
+      thinking は Claude Code と同じく保存しない)、GENERIC (道具の結果) → tool
+    - USER_INPUT は <USER_REQUEST> の中身だけ (agy が書き足す時刻や設定の変更は捨てる)
+    - SYSTEM_MESSAGE は送り主で分ける。本人の発言ではないので user にはしない
+      (夜間の蒸留は user の行を本人の発言として根拠にする):
+      裏で動かしたコマンドの結果 (sender=<会話ID>/task-N) → tool、
+      それ以外 (親の会話からサブエージェントへの指示、フックの差し戻し等) → system
+    - ERROR_MESSAGE (モデル出力のエラー) は対象外
+    - message_uuid: <会話ID>:S<step_index> (再送しても同じ = 冪等)
+    - session_id: 'agy:' プレフィックス + 会話ID
+    - originator: 起動のしかた(interactive = 対話 / print = -p。Codex の codex-tui /
+      codex_exec に当たる)。sender が会話DBから読んで同梱する
+    - 本文の NUL は Postgres の text に入らずチャンクごと保存できないので取り除く
+    """
+    device = payload.get("device", "unknown")
+    conv_id = payload.get("session_id") or "unknown"
+    project_key = normalize_project_key(
+        payload.get("git_remote_url"), payload.get("project_dir"), device
+    )
+    model = _agy_model(payload.get("context_model"))
+    originator = payload.get("originator")
+    if not isinstance(originator, str) or not originator:
+        originator = None
+    try:
+        line_offset = int(payload.get("line_offset") or 0)
+    except (TypeError, ValueError):
+        line_offset = 0
+    rows: list[dict] = []
+    # 改行だけで分ける(splitlines は本文中の U+2028 でも切る)
+    for lineno, line in enumerate((payload.get("transcript") or "").split("\n"),
+                                  line_offset):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):   # 壊れた行、桁の多すぎる数値、深すぎる入れ子
+            continue  # 壊れた行はスキップ(rawには残っている)
+        if not isinstance(obj, dict):
+            continue
+        model = _agy_model(obj.get("model")) or model
+        stype = obj.get("type")
+        if stype == "USER_INPUT":
+            # 本人の入力(USER_EXPLICIT)だけ user。それ以外の出所は本人の発言にしない
+            role = "user" if obj.get("source") == "USER_EXPLICIT" else "system"
+            content = _agy_text(obj.get("content"))
+            # 書き足された部分は捨てる(時刻は ts に残る)。処理中に続けて打つと
+            # 1つの入力に複数入るので全部つなぐ
+            found = _AGY_USER_REQUEST.findall(content)
+            if found:
+                content = "\n\n".join(found)
+        elif stype == "SYSTEM_MESSAGE":
+            content = _agy_text(obj.get("content"))
+            role = _agy_system_role(content)
+            if role == "tool" and content:
+                content = f"[tool_result] {content}"
+        elif stype == "PLANNER_RESPONSE":
+            role = "assistant"
+            out = [_agy_text(obj.get("content"))]
+            calls = obj.get("tool_calls")
+            for call in calls if isinstance(calls, list) else []:
+                if not isinstance(call, dict):
+                    continue
+                args = _agy_text(call.get("args"))
+                out.append(f"[tool_use:{_agy_text(call.get('name')) or '?'}] {args}")
+            content = "\n".join(p for p in out if p)
+        elif stype == "GENERIC":
+            role = "tool"
+            # 失敗した step は content(時刻など)と error(失敗の理由)の両方を持つ
+            result = "\n[error] ".join(
+                x for x in (_agy_text(obj.get("content")), _agy_text(obj.get("error"))) if x)
+            content = f"[tool_result] {result}" if result else ""
+        else:
+            continue
+        # NUL と単独のサロゲートは Postgres に入らず、チャンクの turns が全部戻るので除く
+        content = content.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+        if not content.strip():
+            continue
+        step = obj.get("step_index")
+        rows.append({
+            "device": device,
+            "project_key": project_key,
+            "session_id": f"agy:{conv_id}",
+            "message_uuid": f"{conv_id}:S{step if type(step) is int else lineno}",
+            "role": role,
+            "content": content,
+            "ts": _agy_ts(obj.get("created_at")),
+            "cwd": payload.get("project_dir"),
+            "git_branch": payload.get("git_branch"),
+            "model": model,
+            "payload_id": payload_id,
+            "agent": "agy",
+            "originator": originator,
         })
     return rows

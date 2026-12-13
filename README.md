@@ -134,6 +134,18 @@ opencode (kimi 等を動かす CLI) のセッションも同じ経路に載る�
 - 除外 — セッションの作業ディレクトリで sync-exclude.txt を適用する (Codex と同じく hook 経路ではないので `NAS_MEMORY_DISABLE` は効かない)
 - 配置順 — ingest を先に更新すること。未対応の ingest は `agent='opencode'` を 400 で拒否し、送信ループは最初の失敗で打ち切るためスプールが滞留する
 
+## agy (Antigravity CLI) 対応
+
+agy の会話も同じ経路に載る。agy は会話ごとに `~/.gemini/antigravity-cli/brain/<会話ID>/.system_generated/logs/transcript_full.jsonl` を持ち、1行が1 step (step_index は 0 からの行番号と一致)。
+
+- 収集 — sender が transcript_full.jsonl を走査し、Codex と同じく**増分送信**する: 送信済み行数を `~/.claude-spool/agy-sent.jsonl` に記録し、mtime が 5 分以上前のファイルの新しい完全行だけを `line_offset` 付き・8MB チャンクで送る (8MB は行をまとめるときの目安で、1行が 8MB を超えるときはその行だけで1ペイロードにする)。既存の行は書き換わらない (裏で動かしたコマンドの step は RUNNING のまま残り、結果は後の SYSTEM_MESSAGE の step として追記される) ので、step の status では待たない
+- 作業フォルダ — 会話DB `~/.gemini/antigravity-cli/conversations/<会話ID>.db` の `trajectory_metadata_blob` に登録された作業フォルダでプロジェクト (project_key) と除外 (sync-exclude.txt) を決める (会話記録には無い)。ここは会話を作ったときに決まり、別のフォルダから再開しても、会話の中で cd しても変わらない (Claude Code の cwd、Codex の開始時の cwd に当たる)。Claude から agy を呼ぶプラグインは `--add-dir <リポジトリ>` を付けて起動するので、そのリポジトリが1つだけ登録される。作業フォルダが 2 つ以上あるのは、登録済みのフォルダで起動して `--add-dir` でさらに足したときだけで、どれが起動したフォルダかの印が無く除外判定ができないので送らない。`file:///` 以外の作業フォルダがある・読めない形のときも送らない。送らないと決まった会話は大きさと時刻だけ記録し、ファイルが変わるまで読み直さない。DB が無い・まだ書かれていない・ロック中・壊れて見えるときは記録せず次の回に試す。フォルダは会話記録を読む前に決めるので、試し直しは DB を開くだけで済む。作業フォルダの `.` や `..` は畳んでから除外と照合する
+- 起動のしかた — 会話DBの外側のフィールド25 (1 = 対話、2 = `-p`) を turns の `originator` に `interactive` / `print` として入れる。`-p` は Claude などほかのエージェントからの呼び出しを含む。Claude Code・Codex と同じく役割 (user) は変えず、区別は `originator` で行う
+- 蒸留 — ingest が `agent='agy'` の turns に正規化する。USER_INPUT は user (source が USER_EXPLICIT のときだけ。それ以外は system。agy が本人の入力を `<USER_REQUEST>` で包み時刻や設定の変更を書き足すので、`<USER_REQUEST>` があればその中身だけを保存し、無ければ入力をそのまま保存する)、PLANNER_RESPONSE は assistant (本文と道具の呼び出し。thinking は保存しない)、GENERIC (道具の結果) は tool (失敗した step は content の後に `[error]` で失敗の理由をつなげる)。SYSTEM_MESSAGE は本人の発言ではないので user にせず、送り主で分ける: 裏で動かしたコマンドの結果 (sender が `<会話ID>/task-N`) は tool (`[tool_result]` 付き)、それ以外 (親の会話からサブエージェントへの指示 = sender が会話ID、フックの差し戻し等) は system。時刻は ISO8601 として読めるものだけ、Postgres が読める形に書き直して保存する。SYSTEM_MESSAGE の送り主は最初の `<SYSTEM_MESSAGE>` の行の直後の見出しだけで決める (本文に引用された見出しでは決めない)。本文の NUL と単独のサロゲートは Postgres の text に入らないので取り除き (サロゲートは ? に置き換える)、それらを含むモデル名は保存しない。`<USER_REQUEST>` が1つの入力に複数あるときは全部つなぐ。ERROR_MESSAGE (モデル出力のエラー) は対象外。`message_uuid` は `<会話ID>:S<step_index>` なので再送しても重複しない
+- 初回 — `agy-sent.jsonl` に載っていない会話は、送る条件 (5 分以上止まっている・作業フォルダが決まる) を初めて満たした走査で先頭から送る。sender を入れた端末では、手元に残っている agy の会話がこれで全部送られる (バックフィルを別に流す必要は無い)。送りたくない会話のフォルダは、sender が初めて動く前に sync-exclude.txt に書いておく
+- 除外 — hook 経路ではないので `NAS_MEMORY_DISABLE` は効かない。止めるには sync-exclude.txt に書く
+- 配置順 — ingest を先に更新すること (opencode と同じ理由)
+
 新しいツールを収集対象に加えるときは、この 2 か所 (sender の走査 + ingest のパーサ) を足す。保存形式がツールごとに違うため共通化はしていない。
 
 ## 初回データ移行 (バックフィル)

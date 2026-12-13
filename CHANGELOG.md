@@ -5,6 +5,20 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.7.0] - 2026-12-13
+
+### agy (Antigravity CLI) の会話を収集する
+
+sender が `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl` を走査し、
+Codex と同じく送信済み行数 (`~/.claude-spool/agy-sent.jsonl`) から先の完全行だけを、mtime が 5 分以上前の
+ファイルに限って送る。プロジェクトと除外は会話DB (`conversations/<会話ID>.db`) に
+登録された作業フォルダで決める。登録済みのフォルダに `--add-dir` でさらに足して作業フォルダが 2 つ以上ある会話は、
+どれが起動したフォルダか分からないので送らない。起動のしかた (会話DBの印。対話 / `-p`) を `originator` に
+`interactive` / `print` として入れる。ingest は `agent='agy'` を受け付け、`parse_agy` で turns に正規化する
+(USER_INPUT→source が USER_EXPLICIT のときだけ user で `<USER_REQUEST>` があればその中身だけ、それ以外の source は system、PLANNER_RESPONSE→assistant、道具の結果→tool。
+SYSTEM_MESSAGE は送り主で分け、コマンドの結果→tool、親の会話からの指示やフックの差し戻しなど→system。thinking と
+ERROR_MESSAGE は保存しない、本文の NUL は取り除く、ID は `<会話ID>:S<step_index>`)。作業フォルダが決まらない会話は送らない。送信済みの記録に無い会話は、送る条件を初めて満たした走査で先頭から送る (手元に残っている会話も送られる)。配置は ingest を先に更新してから sender (O-209)。
+
 ## [v0.6.0] - 2026-12-06
 
 ### agy (Antigravity CLI) で Claude Code 用のフックを動かす

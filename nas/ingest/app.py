@@ -17,7 +17,7 @@ from psycopg.types.json import Json
 from psycopg_pool import ConnectionPool
 
 from exclude import is_excluded, load_entries, normalize_project_key
-from parsers import parse_codex_rollout, parse_opencode, parse_transcript
+from parsers import parse_agy, parse_codex_rollout, parse_opencode, parse_transcript
 
 # ---------------------------------------------------------------- 設定
 
@@ -148,7 +148,7 @@ async def ingest(request: Request) -> dict:
     if kind not in ("transcript", "auto_memory"):
         raise HTTPException(status_code=400, detail=f"unknown kind: {kind}")
     agent = payload.get("agent", "claude-code")
-    if agent not in ("claude-code", "codex", "opencode"):
+    if agent not in ("claude-code", "codex", "opencode", "agy"):
         raise HTTPException(status_code=400, detail=f"unknown agent: {agent}")
 
     # 収集除外(§8.3 第二防衛線)。200で応えて何も保存しない:
@@ -207,6 +207,7 @@ TRANSCRIPT_PARSERS = {
     "claude-code": parse_transcript,
     "codex": parse_codex_rollout,
     "opencode": parse_opencode,
+    "agy": parse_agy,
 }
 
 
