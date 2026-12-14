@@ -5,6 +5,17 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.7.1] - 2026-12-14
+
+### skills: 端末ごとの場所を共通の補助スクリプトで決める
+
+claude-config の skill に直書きしていた Windows 側のユーザーフォルダ・Godot・ゲームの場所を、
+`skills/_shared/skill_env.sh` (bash / zsh) と `skill_env.py` で端末ごとに決めるようにした。WSL は
+`%USERPROFILE%` と `%TEMP%` を cmd.exe から読み、Linux・Mac はホームと PATH から探す。どれも環境変数
+(`SK_HOME` `SK_TMP` `GODOT` `SEVENTEEN_DIR`) で上書きでき、WSL では Windows の形のパスも受ける。決まらない値は
+渡すべき名前を出して止まる。Godot を使う skill、vrm-qc、windows-chrome-from-wsl、wezterm-herdr などをこれに
+合わせ、blender-cel-look-godot と kindle-capture-ocr を追加した (O-239)。
+
 ## [v0.7.0] - 2026-12-13
 
 ### agy (Antigravity CLI) の会話を収集する
