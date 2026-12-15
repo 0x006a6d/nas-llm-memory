@@ -5,6 +5,14 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.7.3] - 2026-12-16
+
+### hooks: push 後のボード確認が小文字の接頭辞のカード ID を読む
+
+claude-config の `hooks/board_after_push.py` が、カード ID の接頭辞を大文字 1 字に限っていたのをやめ、
+小文字の接頭辞 (k-314 など) のカードも読むようにした。「カード ID の無いコミット」の判定は、ボードの行か
+issues のノートにある ID だけを数える。カードが 1 枚も無いときは前と同じ形で見る (A-35)。
+
 ## [v0.7.2] - 2026-12-16
 
 ### skills: kindle-capture-ocr を今の運用に合わせる
