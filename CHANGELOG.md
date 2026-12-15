@@ -5,6 +5,14 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.7.2] - 2026-12-16
+
+### skills: kindle-capture-ocr を今の運用に合わせる
+
+claude-config の skill kindle-capture-ocr に、保存先の分野別フォルダ、読む向きの確かめ方、1 画面 1 ページの
+本の切り分け (`--nosplit`)、OCR までを何冊も続けて流す型、英文と漢字の読み直し、PDF の確かめ方、
+タブレットの縦向き用の PDF の作り方を足した。ふりがなと漢字の直しの事例は references に分けた (k-314)。
+
 ## [v0.7.1] - 2026-12-14
 
 ### skills: 端末ごとの場所を共通の補助スクリプトで決める
