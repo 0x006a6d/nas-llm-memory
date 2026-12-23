@@ -8,6 +8,8 @@ Codexには@import構文が無いため、マーカーで区切った管理セ�
 - agy(Antigravity CLI): ~/.gemini/config/AGENTS.md と GEMINI.md の管理セクションに
   memory/general/index.md を2つに分けて展開する。agyは1ファイルを24,000バイトで
   切り捨てるため(1.5.25で実測)、`## `見出しの境目で分ける
+- Hermes Agent: ~/.hermes/SOUL.md の管理セクションに memory/general/index.md を展開する。
+  作業フォルダに関係なく毎回読まれるのはこのファイルだけ。長いと途中が省かれるので警告する
 - プロジェクト(§3.2): 登録済みプロジェクトに AGENTS.override.md を生成する。
   内容は「手書きAGENTS.md全文 + 管理セクション(memory/<key>/index.md)」。
   codex 0.144.1 は <project>/.codex/AGENTS.md を読まず、AGENTS.override.md が
@@ -36,6 +38,8 @@ REGISTRY = Path.home() / ".claude-spool" / "codex-projects.json"
 OVERRIDE_MAX_BYTES = 32 * 1024
 # agyが1ファイルを切り捨てる大きさ(1.5.25で実測: 25,000B強のファイルは末尾が届かない)
 AGY_MAX_BYTES = 24_000
+# Hermesが1ファイルを省かずに読む文字数の下限(v1.0.8のCONTEXT_FILE_MAX_CHARS)
+HERMES_MAX_CHARS = 20_000
 
 
 def update_global_agents(config_dir) -> bool:
@@ -76,10 +80,20 @@ def _write_section(target: Path, section: str):
     new = _compose(current, section)
     if new == current:
         return False
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(new, encoding="utf-8")
-    tmp.rename(target)
+    _replace(target, new)
     return True
+
+
+def _replace(target: Path, text: str):
+    """targetを一時ファイル経由で置き換える。権限は緩めず、書いている途中もほかの利用者に見せない。"""
+    tmp = target.with_name(target.name + ".tmp")
+    if target.exists():
+        tmp.unlink(missing_ok=True)
+        tmp.touch(mode=0o600)
+    tmp.write_text(text, encoding="utf-8")
+    if target.exists():
+        tmp.chmod(target.stat().st_mode & 0o777)
+    tmp.rename(target)
 
 
 def _remove_section(target: Path) -> bool:
@@ -99,9 +113,7 @@ def _remove_section(target: Path) -> bool:
     if not rest.strip():
         target.unlink()
         return True
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(rest, encoding="utf-8")
-    tmp.rename(target)
+    _replace(target, rest)
     return True
 
 
@@ -159,6 +171,25 @@ def update_global_agy(config_dir) -> bool:
         if n > AGY_MAX_BYTES:
             print(f"agents_sync: WARN {target} が{AGY_MAX_BYTES}Bを超過({n}B)。"
                   "agy側で末尾が切り捨てられる", file=sys.stderr)
+    return changed
+
+
+def update_global_hermes(config_dir) -> bool:
+    """memory/general/index.md を Hermes の SOUL.md の管理セクションへ展開する。
+
+    書き換えたらTrue。SOUL.mdが無い端末(Hermes未使用か初回起動前)では何もしない。
+    先に作ると、Hermesが初回に置く既定の本文が入らなくなるため。
+    """
+    from hermes_hook_bridge import hermes_home      # ここで読む。橋渡しの不具合を、ほかの配布に広げない
+    target = (Path(hermes_home(for_command=True)) / "SOUL.md").resolve()     # リンクなら、リンク先を書き換える
+    index = Path(config_dir) / "memory" / "general" / "index.md"
+    if not target.is_file() or not index.exists():
+        return False
+    changed = _write_section(target, f"{BEGIN}\n{index.read_text(encoding='utf-8').strip()}\n{END}")
+    n = len(target.read_text(encoding="utf-8"))
+    if n > HERMES_MAX_CHARS:
+        print(f"agents_sync: WARN {target} が{HERMES_MAX_CHARS}文字を超過({n}文字)。"
+              "コンテキストの小さいモデルでは途中が省かれる", file=sys.stderr)
     return changed
 
 
@@ -335,6 +366,10 @@ if __name__ == "__main__":
             update_global_agy(config_dir)
         except Exception as e:
             print(f"agents_sync: WARN agy向けの配布に失敗: {e}", file=sys.stderr)
+        try:
+            update_global_hermes(config_dir)
+        except Exception as e:
+            print(f"agents_sync: WARN Hermes向けの配布に失敗: {e}", file=sys.stderr)
         n = update_project_agents(config_dir)
         print(f"同期完了(プロジェクト更新: {n}件)")
     elif cmd == "register" and len(sys.argv) == 3:

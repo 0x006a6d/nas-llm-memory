@@ -5,6 +5,16 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.8.0] - 2026-12-23
+
+### Hermes Agent に索引とフックを配る
+
+sender.py が、Hermes の設定がある端末で、共通の索引を ~/.hermes/SOUL.md の管理セクションへ書き、Claude Code の PreToolUse・UserPromptSubmit・Stop のフックを動かす橋渡し (hermes_hook_bridge.py) を Hermes の shell hooks に登録する。道具の名前・引数・会話の記録は Claude Code の形に直して渡す。いまの作業フォルダを確かめられないときは、道具を止めて絶対パスを求める。Hermes の仕様により、Stop のフックはコードを書き換えた番だけで動き、PostToolUse のフックは動かない。利用者が承認か設定の項目を消したら、自動では戻さない。
+
+### 索引の書き込みで権限を保つ
+
+agents_sync.py が管理セクションを書き換えるとき、元のファイルの権限を引き継ぐ。
+
 ## [v0.7.3] - 2026-12-16
 
 ### hooks: push 後のボード確認が小文字の接頭辞のカード ID を読む

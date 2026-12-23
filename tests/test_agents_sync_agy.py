@@ -42,7 +42,7 @@ class AgyDistributionTest(unittest.TestCase):
         (self.config / "memory" / "general").mkdir(parents=True)
         self.index = self.config / "memory" / "general" / "index.md"
         self.agy = self.home / ".gemini" / "config"
-        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home), "HERMES_HOME": str(self.home / ".hermes")})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.mod = load_agents_sync()
@@ -137,6 +137,30 @@ class AgyDistributionTest(unittest.TestCase):
         self.index.write_text("# idx\n" + section("a", 3000), encoding="utf-8")
         self.mod.update_global_agy(self.config)
         self.assertFalse((self.agy / "GEMINI.md").exists())
+
+    @mock.patch.object(sys, "path", [str(HOOKS)] + sys.path)
+    def test_hermes_section_keeps_handwritten_text(self):
+        self.index.write_text("# General index\n- 事実\n", encoding="utf-8")
+        self.assertFalse(self.mod.update_global_hermes(self.config))      # SOUL.md が無ければ作らない
+        soul = self.home / ".hermes" / "SOUL.md"
+        self.assertFalse(soul.exists())
+        soul.parent.mkdir(parents=True)
+        soul.write_text("You are Hermes.", encoding="utf-8")
+        self.assertTrue(self.mod.update_global_hermes(self.config))
+        text = soul.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("You are Hermes.\n\n" + self.mod.BEGIN))
+        self.assertIn("- 事実", text)
+        self.assertFalse(self.mod.update_global_hermes(self.config))
+        # リンクはリンクのまま残し、権限を緩めない
+        real = self.home / "real.md"
+        soul.rename(real)
+        real.chmod(0o600)
+        soul.symlink_to(real)
+        self.index.write_text("- 新しい事実\n", encoding="utf-8")
+        self.assertTrue(self.mod.update_global_hermes(self.config))
+        self.assertTrue(soul.is_symlink())
+        self.assertIn("- 新しい事実", real.read_text(encoding="utf-8"))
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

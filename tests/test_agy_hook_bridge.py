@@ -931,6 +931,7 @@ class AgyHookBridgeTest(unittest.TestCase):
         calls = []
         with mock.patch.object(sender, "CONFIG", self.tmp / "no-config.json"), \
                 mock.patch.object(sender, "agents_sync", None), \
+                mock.patch.object(sender, "register_hermes_bridge"), \
                 mock.patch.object(used_by_sender, "register_within",
                                   lambda wait: calls.append(wait) or (_ for _ in ()).throw(OSError("失敗"))):
             self.assertIsNone(sender.main())
