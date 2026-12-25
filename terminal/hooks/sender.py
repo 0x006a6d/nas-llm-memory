@@ -3,6 +3,7 @@
 
 at-least-once。重複はDB側UNIQUE制約で吸収される。
 NAS到達不能時は静かに諦める(スプールに残ることが記録)。
+NASが受け付けないファイルは rejected/ へ移し、後ろの送信を続ける。
 """
 import fcntl
 import hashlib
@@ -15,6 +16,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -41,6 +43,16 @@ OPENCODE_MIN_AGE = 300  # 書きかけ応答回避: 最終更新が5分以上前
 OPENCODE_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるmessage行の上限(初回走査の分割)
 AGY_MIN_AGE = 300  # 会話の途中回避: mtimeが5分以上前の会話記録のみ送る
 AGY_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるstep行の上限
+# 会話1本を分けて送る大きさ。NASは1ペイロードをjsonbの1値に入れ、jsonbは全体で
+# 268,435,455バイトまでしか持てない
+TRANSCRIPT_CHUNK_BYTES = 100_000_000
+REJECT_CODES = (400, 413, 422)  # 中身が原因の拒否。送り直しても通らない
+# 5xxは、この回数に達し、最初の失敗からこの秒数が過ぎたら退避する
+REJECT_AFTER = 5
+REJECT_AFTER_SEC = 24 * 3600
+MAX_FAILURES = 5       # 1回の実行で失敗がこれだけ出たら今回は終える
+MIN_SEND_RATE = 1_000_000   # 制限時間を決める、見込む最低の速さ(バイト/秒)
+_KEY_MARK = re.compile(r"-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -48,8 +60,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # 追従しない → HTTPErrorになり送信失敗として扱われる
 
 
-def _post_curl(url: str, token: str, cert: str, path: Path) -> bool:
-    """urllibで送れない環境向けのcurl代替送信。
+def _timeout(size: int) -> int:
+    """1ファイルの送信の制限時間(秒)。大きいものは遅い回線でも送り切れる長さにする。"""
+    return 60 + size // MIN_SEND_RATE
+
+
+def _post_curl(url: str, token: str, cert: str, path: Path):
+    """urllibで送れない環境向けのcurl代替送信。_postと同じ (応答コード, 本文) を返す。
 
     macOS 15+のローカルネットワーク権限は非AppleバイナリのLAN接続を
     EHOSTUNREACHで無言拒否する(brew Pythonが該当。GUIで許可しても
@@ -61,18 +78,280 @@ def _post_curl(url: str, token: str, cert: str, path: Path) -> bool:
     """
     curl = "/usr/bin/curl" if Path("/usr/bin/curl").exists() else "curl"
     try:
+        limit = _timeout(path.stat().st_size)
         r = subprocess.run(
-            [curl, "--silent", "--output", "/dev/null",
-             "--write-out", "%{http_code}", "--max-time", "60",
+            [curl, "--silent",
+             "--write-out", "\\n%{http_code}", "--max-time", str(limit),
              "--cacert", cert,
              "--header", "Content-Type: application/json",
              "--header", "@-",
              "--data-binary", f"@{path}", url],
             input=f"Authorization: Bearer {token}",
-            capture_output=True, text=True, timeout=90)
+            capture_output=True, text=True, timeout=limit + 30)
+        body, _, code = r.stdout.rpartition("\n")
+        return (int(code), body) if r.returncode == 0 else (0, "")
+    except Exception:
+        return 0, ""
+
+
+def _split_transcript(f: Path) -> list:
+    """大きすぎるClaude Codeの会話を、行の区切りで分けてpendingに置き直す。
+
+    送るファイルを順に返す(分ける必要が無ければ元のファイル)。
+    ingestは1行ずつ独立に読み、(session_id, message_uuid) で重複を除くので、
+    分けても読み取る内容は変わらない。event_idは元の値と順番から決める
+    (途中で止まってやり直しても、同じ部分が二重に入らない)。
+    """
+    payload = json.loads(f.read_bytes())
+    text = payload.pop("transcript", None)
+    event_id = payload.get("event_id")
+    if payload.get("agent", "claude-code") != "claude-code" \
+            or not isinstance(text, str) or not event_id:
+        return [f]
+    cuts, size, in_key = [0], 0, False
+    # splitlines() は U+2028 等でも切るので、JSONLの区切りの \n だけで分ける
+    for m in re.finditer(r"[^\n]*\n|[^\n]+", text):
+        n = len(m.group().encode("utf-8", "surrogatepass"))
+        # NASは1ペイロードごとに秘密鍵を消すので、BEGINとENDの間では切らない
+        # (ENDの無いBEGINだけの文もあるため、待つのは2倍の大きさまで)
+        if size and size + n > TRANSCRIPT_CHUNK_BYTES * (2 if in_key else 1):
+            cuts.append(m.start())
+            size = 0
+        size += n
+        marks = _KEY_MARK.findall(m.group())
+        if marks:
+            in_key = marks[-1] == "BEGIN"
+    if len(cuts) == 1:
+        return [f]
+    cuts.append(len(text))
+    tmps = []
+    try:
+        for i, (a, b) in enumerate(zip(cuts, cuts[1:]), 1):
+            tmps.append(f.with_name(f"{f.stem}-p{i:03d}.json.tmp"))
+            tmps[-1].write_text(json.dumps(
+                {**payload, "event_id": f"{event_id}-p{i:03d}", "transcript": text[a:b],
+                 "part": i, "parts": len(cuts) - 1}, ensure_ascii=False), encoding="utf-8")
+    except BaseException:
+        for tmp in tmps:          # 一部だけを送らない。元のファイルは残る
+            tmp.unlink(missing_ok=True)
+        raise
+    parts = [tmp.rename(tmp.with_suffix("")) for tmp in tmps]
+    f.unlink()
+    return parts
+
+
+def _needs_split(f: Path) -> bool:
+    """分けて送る大きさか。codex・opencode・agy は作るときに分けてあるので対象外。"""
+    # 分けたあとの部分(-p001 等)も対象外
+    try:
+        return (not re.match(r"codex-|opencode-|agy-|.+-p\d{3}\.json$", f.name)
+                and f.stat().st_size > TRANSCRIPT_CHUNK_BYTES)
+    except OSError:
+        return False
+
+
+def _reject(f: Path, reason: str) -> None:
+    """NASが受け付けないファイルを rejected/ へ移し、理由を残す。移せなければpendingに残る。"""
+    dest = SPOOL / "rejected"
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        f.rename(dest / f.name)
+        with open(SPOOL / "rejected.log", "a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%F %T')} {f.name} {reason}\n")
+    except OSError:
+        pass
+
+
+def _post(opener, url: str, token: str, data: bytes):
+    """送って、HTTPの (応答コード, 本文) を返す。届かなければ (0, "")。"""
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+    })
+    try:
+        with opener.open(req, timeout=_timeout(len(data))) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read(2000).decode("utf-8", "replace")
+        except Exception:
+            return exc.code, ""
+    except Exception:
+        return 0, ""
+
+
+def _saved(body: str) -> bool:
+    """200の応答が、NASが実際に保存したものか(除外・重複は何も書かずに200を返す)。"""
+    try:
+        res = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(res, dict) and "payload_id" in res
+
+
+def _healthy(opener, url: str, cert: str) -> bool:
+    """ingestの /health (DBに問い合わせて返す)が200か。"""
+    health = re.sub(r"/ingest/?$", "/health", url)
+    try:
+        with opener.open(health, timeout=10) as resp:
+            return resp.status == 200
+    except urllib.error.HTTPError:
+        return False
+    except Exception:
+        pass
+    curl = "/usr/bin/curl" if Path("/usr/bin/curl").exists() else "curl"
+    try:
+        r = subprocess.run(
+            [curl, "--silent", "--output", "/dev/null", "--write-out", "%{http_code}",
+             "--max-time", "10", "--cacert", cert, health],
+            capture_output=True, text=True, timeout=20)
+        return r.returncode == 0 and r.stdout.strip() == "200"
     except Exception:
         return False
-    return r.returncode == 0 and r.stdout.strip() == "200"
+
+
+def _group(name: str):
+    """行の順に届ける必要がある組(分けたClaude Codeの会話・agyの会話)の名前。"""
+    m = re.match(r"(agy-.+)-\d{9}-", name) or re.match(r"(.+)-p\d{3}\.json$", name)
+    return m.group(1) if m else None
+
+
+def _load_failures(path: Path) -> dict:
+    """名前 → [数えた失敗の回数, 数え始めた時刻, 最後に試した時刻]。"""
+    try:
+        return {str(k): [int(v[0]), float(v[1]), float(v[2])] for k, v in
+                json.loads(path.read_text(encoding="utf-8")).items()}
+    except Exception:
+        return {}
+
+
+def _save_failures(path: Path, state: dict) -> None:
+    state = {k: v for k, v in state.items() if (SPOOL / "pending" / k).exists()}
+    if not state:
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        tmp.rename(path)
+    except OSError:
+        pass                      # 端末の容量不足等。記録できなくても送信は続ける
+
+
+def _send_pending(opener, url: str, token: str, cert: str) -> bool:
+    """pendingを送る。NASが保存できている(か、送り残しが無い)ならTrueを返す。
+
+    失敗したことの無いものを先に名前の順で送り、失敗したものはそのあと、
+    最後に試した時刻の古い順に送る(失敗し続けるファイルで後ろを止めない)。
+
+    - 200: sentへ移す
+    - REJECT_CODES: 中身が原因なので、rejectedへ移す。同じ会話の続きは待たせずに送る
+    - 5xx・応答なし: /health が正常ならファイル側の問題とみて次へ進み、異常なら終える。
+      5xxが続くものはREJECT_AFTER回かつREJECT_AFTER_SEC秒でrejectedへ移す。
+      応答なしは回線が遅いだけのこともあるので、pendingに残す
+    - ingestが未対応の種類: pendingに残し、同じ種類の残りはその回は飛ばす
+    - それ以外(401・3xx等): どのファイルでも同じ結果になるので、次回に送り直す
+
+    NAS側の不具合や容量不足で全部が断られることもあるので、rejectedへ移すのは、
+    同じ回にNASがほかのファイルを保存できたときだけにする。
+    """
+    pending, sent = SPOOL / "pending", SPOOL / "sent"
+    state_path = SPOOL / "send-failures.json"
+
+    state = _load_failures(state_path)
+    tried = {}                    # 失敗したファイルとその組 → 最後に試した時刻
+    for name, (_, _, last) in state.items():
+        key = _group(name) or name
+        tried[key] = max(last, tried.get(key, 0))
+    # 大きい会話は分けるのにメモリを使うので、まだ試していないものの中で最後にする
+    files = sorted(((tried.get(_group(f.name) or f.name, 0), _needs_split(f), f.name, f)
+                    for f in pending.glob("*.json")))
+    use_curl = saved = False
+    done = True
+    refused = {}                  # 中身が原因の拒否 → 応答コード
+    failed = {}                   # /healthが正常なのに5xx → 応答コード
+    failures = 0
+    left = False                  # 送れずに残したものがある
+    held = set()
+    unknown = set()               # ingestが未対応の種類(ファイル名の先頭: codex・agy等)
+
+    def note(f):
+        """試した時刻を残し、次回は後ろに回す。途中で止められても覚えておく。"""
+        now = time.time()
+        n, first, _ = state.get(f.name, (0, now, now))
+        state[f.name] = [n, first, now]
+        _save_failures(state_path, state)
+
+    def each():
+        nonlocal left
+        for _, large, _, f in files:
+            try:
+                yield from _split_transcript(f) if large else [f]
+            except (OSError, MemoryError):
+                left = True       # 端末側の容量不足等。大きいまま送らず、次回に分け直す
+            except ValueError:
+                yield f           # JSONとして読めない。NASの判断に任せる
+
+    for f in each():
+        key = _group(f.name) or f.name
+        if key in held or f.name.split("-")[0] in unknown:
+            continue
+        code = 0
+        try:
+            if not os.access(f, os.R_OK):
+                raise PermissionError(f)
+            if not use_curl:
+                code, body = _post(opener, url, token, f.read_bytes())
+        except MemoryError:
+            pass                  # curlはファイルから直接送る
+        except OSError:
+            held.add(key)         # 読めないファイルで後ろを止めない
+            left = True
+            continue
+        if code == 0:
+            # urllibが失敗してもcurlなら通る環境がある(_post_curl docstring)
+            code, body = _post_curl(url, token, cert, f)
+            use_curl = use_curl or code != 0
+        # ingestが古くてまだ知らない種類の記録は、更新されれば通るのでpendingに残す
+        if code == 200:
+            f.rename(sent / f.name)
+            saved = saved or _saved(body)
+        elif code == 400 and re.search(r"unknown (agent|kind)", body):
+            unknown.add(f.name.split("-")[0])
+            left = True
+        elif code in REJECT_CODES:
+            refused[f] = code
+            if not saved:         # 全部が断られているかもしれないので、数を限る
+                failures += 1
+                note(f)
+        elif code == 0 or 500 <= code < 600:
+            failures += 1
+            left = True
+            held.add(key)
+            note(f)
+            if not _healthy(opener, url, cert):
+                done = False
+                break
+            if code >= 500:
+                failed[f] = code
+        else:
+            done = False
+            break
+        if failures >= MAX_FAILURES:
+            left = True
+            break
+
+    if saved:
+        for f, code in refused.items():
+            _reject(f, f"HTTP {code}")
+        for f, code in failed.items():
+            n, first, last = state[f.name]
+            first = first if n else last      # NASが止まっていた間は日数に入れない
+            state[f.name] = [n + 1, first, last]
+            if n + 1 >= REJECT_AFTER and last - first >= REJECT_AFTER_SEC:
+                _reject(f, f"HTTP {code} x{n + 1}")
+    _save_failures(state_path, state)
+    return done and (saved or not (left or refused))
 
 
 def _iso(ts):
@@ -793,31 +1072,8 @@ def main():
     except Exception:
         pass
 
-    use_curl = False
-    for f in sorted(pending.glob("*.json")):
-        ok = False
-        if use_curl:
-            ok = _post_curl(url, token, cert, f)
-        else:
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=f.read_bytes(),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {token}",
-                    },
-                )
-                with opener.open(req, timeout=60) as resp:
-                    ok = resp.status == 200
-            except Exception:
-                # urllibが失敗してもcurlなら通る環境がある(_post_curl docstring)。
-                # curlでも失敗なら本当に到達不能: 次回再送
-                if _post_curl(url, token, cert, f):
-                    ok = use_curl = True
-        if not ok:
-            return
-        f.rename(sent / f.name)
+    if not _send_pending(opener, url, token, cert):
+        return                    # NASが保存できない間は、復旧に使うsentの控えを消さない
 
     # sentの世代整理
     cutoff = time.time() - SENT_KEEP_DAYS * 86400

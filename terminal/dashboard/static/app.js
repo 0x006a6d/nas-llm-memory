@@ -159,6 +159,12 @@ function warnings() {
       (sy.days_since_success !== null && sy.days_since_success !== undefined
         ? `(最後に成功したのは ${sy.days_since_success} 日前)` : "(成功記録なし)") +
       `。配布された hooks・skills・記憶 index が古いままです: ${esc(sy.last_error || "")}` });
+  const waited = (S.spool || {}).pending_waited_days;
+  if (waited >= 1) out.push({ kind: "warn", tag: "送信",
+    text: `この端末の記録が ${waited} 日前から NAS に送られずに残っています(送信待ち ${(S.spool || {}).pending} 件。~/.claude-spool/pending/)。` });
+  const rej = (S.spool || {}).rejected;
+  if (rej) out.push({ kind: "warn", tag: "送信",
+    text: `NAS が受け付けなかった記録が ${rej} 件あります(~/.claude-spool/rejected/。理由は ~/.claude-spool/rejected.log。直したら pending/ へ戻すと送り直します)。` });
   if (N.kanribo && N.kanribo.manryou) out.push({ kind: "warn", tag: "満了",
     text: `保存期間が満了した行政文書ファイルが ${N.kanribo.manryou} 件あります(管理簿タブで確認。夜間バッチが廃棄伺い・移管として起票します)。` });
   if (N.shelf_miketsu) out.push({ kind: "info", tag: "未決",
@@ -1752,7 +1758,7 @@ function renderKanri(el) {
         <tr><td>ingest_url</td><td class="mono">${esc(sp.ingest_url)}</td></tr>
         <tr><td>api_token</td><td>${sp.token_set ? `<span class="chip ok">設定済み</span> <span class="mono faint">fp ${esc(sp.token_fp)}</span>` : '<span class="chip err">未設定</span>'}</td></tr>
         <tr><td>TLS 証明書</td><td><span class="mono faint">${esc(sp.tls_cert || "(未設定)")}</span> ${sp.tls_cert_present ? `<span class="chip ok">あり</span> <span class="mono faint">fp ${esc(sp.tls_cert_fp || "?")}</span>` : '<span class="chip err">なし</span>'}</td></tr>
-        <tr><td>送信キュー</td><td>pending ${sp.pending ?? "·"} 件 / sent ${sp.sent ?? "·"} 件 <span class="faint">(pending が溜まり続けるのは送信失敗のシグナル)</span></td></tr>
+        <tr><td>送信キュー</td><td>pending ${sp.pending ?? "·"} 件 / sent ${sp.sent ?? "·"} 件 / rejected ${sp.rejected ?? "·"} 件 <span class="faint">(pending が溜まり続けるのは送信失敗のシグナル)</span></td></tr>
         <tr><td>最終送信</td><td class="mono">${esc(sp.last_sent_at || "—")} <span class="faint">sender は毎時17分</span></td></tr>
         <tr><td>memory スキャン</td><td class="mono">${esc(sp.last_memory_scan_at || "—")}</td></tr>
         <tr><td>設定同期(git pull)</td><td>${syncCell(sp.sync)}</td></tr>

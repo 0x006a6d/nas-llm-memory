@@ -29,6 +29,7 @@
 
 1. Claude Code のセッションが終わると SessionEnd hook がトランスクリプトをローカルスプールに書く。ここではネットワークに触らないので、NAS が落ちていてもセッションは正常終了する
 2. sender がスプールの未送信分を ingest API に POST する。at-least-once 送達で、重複は DB 側の `UNIQUE(session_id, message_uuid)` が吸収する
+   - ingest が受け付けないファイルは `~/.claude-spool/rejected/` へ移し (理由は `rejected.log`)、残りの送信を続ける。100MB を超える会話は行の区切りで分けて送る
 3. ingest は正規表現 (`ingest/redact_patterns.json`) で API キーや秘密鍵をマスクしてから保存する
 4. 夜間バッチが `claude -p` で生ログから事実を抽出し、検証を通ったものを facts 層に入れ、プロジェクト別の memory index (Markdown) を生成して設定リポジトリに push する
    - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
@@ -136,7 +137,7 @@ opencode (kimi 等を動かす CLI) のセッションも同じ経路に載る�
 - 収集 — sender が `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME` 尊重、`OPENCODE_DB` で上書き可) を読み取り専用で開き、`session` / `message` / `part` の3表から message 1 件 = JSONL 1 行に組み直して送る。**増分送信**: セッションごとに送信済みの最大 `message.time_created` を `~/.claude-spool/opencode-sent.jsonl` に記録し、それより新しい message だけを送る。書きかけの応答を取り込まないよう、最終更新が 5 分以内の message は次回に回す
 - 蒸留 — ingest が `agent='opencode'` の turns に正規化する。`message_uuid` は opencode の message.id (DB 全体で一意) をそのまま使うので再送しても重複しない。part のうち text / tool (呼び出しと結果) / subtask を本文に落とし、reasoning は Claude Code の thinking と同じく保存しない。`originator` にはエージェント種別 (build / plan 等) が入る
 - 除外 — セッションの作業ディレクトリで sync-exclude.txt を適用する (Codex と同じく hook 経路ではないので `NAS_MEMORY_DISABLE` は効かない)
-- 配置順 — ingest を先に更新すること。未対応の ingest は `agent='opencode'` を 400 で拒否し、送信ループは最初の失敗で打ち切るためスプールが滞留する
+- 配置順 — ingest を先に更新すること。未対応の ingest は `agent='opencode'` を 400 で拒否し、そのファイルは ingest を更新するまで `~/.claude-spool/pending/` に残る
 
 ## agy (Antigravity CLI) 対応
 

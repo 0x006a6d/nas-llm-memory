@@ -732,6 +732,19 @@ def spool_state():
             return None
         return datetime.fromtimestamp(newest).strftime("%m-%d %H:%M") if newest else None
 
+    def _waited_days(d):
+        """一番古い送信待ちが置かれてからの日数。無ければNone。"""
+        times = []
+        try:
+            for p in d.glob("*.json"):
+                try:
+                    times.append(p.stat().st_mtime)
+                except OSError:
+                    continue
+        except OSError:
+            return None
+        return int((time.time() - min(times)) // 86400) if times else None
+
     cert_fp = None
     if cert is not None and cert.is_file():
         try:
@@ -749,6 +762,8 @@ def spool_state():
         "tls_cert_fp": cert_fp,
         "pending": _count(spool / "pending"),
         "sent": _count(spool / "sent"),
+        "rejected": _count(spool / "rejected"),
+        "pending_waited_days": _waited_days(spool / "pending"),
         "last_sent_at": _newest_mtime(spool / "sent"),
         "last_memory_scan_at": _mtime_of(spool / "last_memory_scan"),
         "sync": _sync_state(spool),
