@@ -153,6 +153,14 @@ class TestMainRetry(unittest.TestCase):
         self.assertEqual([f[0] for f in fetched], ["r1", "a"])
         self.assertNotIn("id=2;", sqls[-1])
 
+    def test_index_only_rows_survive_the_cap(self):
+        rows = [{"id": 1, "k": "a", "tl": 1, "th": 2, "sl": 0, "sh": 0, "n": 9000},
+                {"id": 2, "k": "b", "tl": 2, "th": 3, "sl": 0, "sh": 0, "n": 9000},
+                {"id": 3, "k": "general", "tl": 0, "th": 0, "sl": 0, "sh": 0, "n": 0}]
+        _, fetched, _ = self.run_main([], rows, set())
+        self.assertEqual([f[0] for f in fetched], ["a"])
+        self.assertIn("general", self.touched)
+
     def test_all_failed_does_not_advance(self):
         sqls, _, failed = self.run_main(["a", "b"], [], {"a", "b"}, alive=False)
         self.assertEqual(failed, [])            # 補償(事実の削除)は走らせない

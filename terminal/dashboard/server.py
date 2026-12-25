@@ -1051,6 +1051,10 @@ def flag_op(op, session_id, note):
 def fact_op(op, project, content, fact_id):
     today = datetime.now().strftime("%Y%m%d")
     by = dollar_quote(f"dashboard-{today}")
+    if op in ("replace", "retire") and run_sql(
+            f"select 1 from facts where id = {int(fact_id)} and rule_section is not null;"):
+        # 大きさの上限と索引の作り直しは rule.py が受け持つ
+        raise ValueError("決まりはここでは直せません。NAS の batch/rule.py で直してください")
     if op == "add":
         sql = ("insert into facts (project_key, content, status, provenance, "
                "confidence, created_by) values "
@@ -1061,10 +1065,10 @@ def fact_op(op, project, content, fact_id):
                "confidence, replaces, created_by) "
                "select project_key, "
                f"{dollar_quote(content)}, 'verified', provenance, 1.0, id, {by} "
-               f"from facts where id = {int(fact_id)} returning id;")
+               f"from facts where id = {int(fact_id)} and rule_section is null returning id;")
     elif op == "retire":
         sql = (f"update facts set retired_by = id where id = {int(fact_id)} "
-               "and retired_by is null returning id;")
+               "and retired_by is null and rule_section is null returning id;")
     else:
         raise ValueError(f"unknown op: {op}")
     return run_sql(sql)

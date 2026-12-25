@@ -64,6 +64,7 @@ def list_pairs(key: str, limit: int) -> list:
         f"AND NOT EXISTS (SELECT 1 FROM facts ga WHERE ga.replaces = a.id) "
         f"AND b.retired_by IS NULL "
         f"AND NOT EXISTS (SELECT 1 FROM facts gb WHERE gb.replaces = b.id) "
+        f"AND a.rule_section IS NULL AND b.rule_section IS NULL "      # 決まりは統合しない
         f"ORDER BY pgroonga_score(a.tableoid, a.ctid) DESC "
         f"LIMIT {limit}) t;"
     ) or []

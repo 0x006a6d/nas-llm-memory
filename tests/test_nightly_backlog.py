@@ -72,6 +72,7 @@ class TestIndexInput(unittest.TestCase):
         facts = [{"id": i, "status": "verified", "date": "2026-01-01", "content": "あ" * 900}
                  for i in range(500)]
         with mock.patch.object(mod, "psql", return_value="500"), \
+                mock.patch.object(mod, "fetch_rules", return_value=[]), \
                 mock.patch.object(mod, "psql_json", return_value=facts) as db, \
                 mock.patch.object(mod, "ask_claude", return_value="# t") as ask:
             mod.build_index_body("general", model="claude-e")

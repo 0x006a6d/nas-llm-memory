@@ -44,6 +44,7 @@ INDEX_MAX_LINES = 150          # 設計書§6.1-4(実測で調整)
 INDEX_MAX_BYTES = 60_000       # Codexのproject_doc_max_bytesを全端末65536へ揃えた上での上限
 # general の索引は agy(24KBのファイル2つ)と Hermes(1ファイル2万字。手書きの本文を含む)にも配る
 INDEX_GENERAL_MAX_CHARS = 18_000
+RULES_MAX_CHARS = 12_000    # うち決まりに使える分。残りを環境の事実に使う(rule.py が超過を断る)
 # 2026-09-04: 30_000ではgeneral(facts 1628件)を8分の1に畳むことになり、
 # 3回引いて毎回同じ8項目(端末固有の構成・バージョン・パス)が落ちた。
 # プロンプトで「落とすな」と指示しても改善せず、圧縮率そのものが原因だったため上限を拡大。
@@ -418,6 +419,15 @@ ENRICH_PROMPT = """以下の事実リストから、Claude Codeのセッショ�
 
 ## 事実リスト(形式: [id][status][日付] 内容)
 {facts}
+"""
+
+
+RULES_NOTE = """
+
+## 別に載せる決まり
+次の決まりは、このindexの先頭に文面のまま載る。出力には、同じ内容を繰り返さない。
+これと食い違う事実も書かない。
+{rules}
 """
 
 
@@ -1274,6 +1284,12 @@ def loses_to_existing(c: dict, d: dict, allow: set) -> bool:
     return isinstance(rep, int) and rep in allow and is_older_than_fact(c, rep)
 
 
+def is_rule(fact_id: int) -> bool:
+    """決まりの印がある事実か。決まりは rule.py でだけ直す。"""
+    return psql(f"SELECT 'rule' FROM facts WHERE id={int(fact_id)} "
+                f"AND rule_section IS NOT NULL;") == "rule"
+
+
 def insert_fact(key: str, c: dict, d: dict, allow: set, run_id: int):
     """1候補をfactsへ挿入(fact_edges・extends引き継ぎ込み)。返り値 (fact_id, replaced, n_ext)。
 
@@ -1282,6 +1298,9 @@ def insert_fact(key: str, c: dict, d: dict, allow: set, run_id: int):
     """
     rep = d.get("replaces")
     rep_ok = isinstance(rep, int) and rep in allow
+    if rep_ok and is_rule(rep):
+        log(f"  {key}: 決まり[{rep}]は置き換えず、並べて登録する")
+        rep_ok = False
     rep_sql = str(rep) if rep_ok else "NULL"
     ext = sorted({e for e in (d.get("extends") or [])
                   if isinstance(e, int) and e in allow
@@ -1390,6 +1409,32 @@ def index_path(project_key: str) -> Path:
     return REPO_DIR / "memory" / dir_name / "index.md"
 
 
+def fetch_rules(project_key: str) -> list:
+    """印の付いた決まりを、索引に載せる順で返す。"""
+    return psql_json(
+        f"SELECT json_agg(json_build_object('id', id, 'section', rule_section, 'content', content) "
+        f"ORDER BY so, rule_section, rule_order, id) FROM (SELECT *, "
+        f"min(rule_order) OVER (PARTITION BY rule_section) AS so FROM current_facts "
+        f"WHERE project_key={q(project_key)} AND rule_section IS NOT NULL) t;")
+
+
+def rule_pending(project_key: str) -> bool:
+    """rule.py の変更で予約された索引の作り直しが残っているか。"""
+    return psql(f"SELECT count(*) FROM batch_retry WHERE project_key={q(project_key)} "
+                f"AND turn_lo=turn_hi AND snap_lo=snap_hi;") not in ("", "0")
+
+
+def rules_markdown(rules: list) -> str:
+    """決まりを見出しごとの箇条書きにする。文面は変えない。"""
+    out, section = [], None
+    for r in rules:
+        if r["section"] != section:
+            section = r["section"]
+            out.append(f"## {section}")
+        out.append("- " + " ".join(r["content"].split("\n")))    # 改行があると箇条書きが崩れる
+    return "\n".join(out)
+
+
 def shorten_index(md: str, limit: int, model: str | None) -> str:
     """索引を limit 文字以内にする。2回まで書き直させ、それでも超えたら末尾の行から落とす。
 
@@ -1424,7 +1469,9 @@ def build_index_body(project_key: str, model: str | None = None):
     入力選別(追補§5): verified優先+新しい順の上位ENRICH_MAX_FACTS件に絞る。
     切り捨てを「60KB切り詰めの文字数の偶然」から「明示した優先順位」に変える。
     """
-    total = int(psql(f"SELECT count(*) FROM current_facts WHERE project_key={q(project_key)};"))
+    rules = rules_markdown(fetch_rules(project_key))
+    total = int(psql(f"SELECT count(*) FROM current_facts WHERE project_key={q(project_key)} "
+                     f"AND rule_section IS NULL;"))
     if total > ENRICH_MAX_FACTS:
         log(f"  WARN: {project_key} のfacts {total}件が上限{ENRICH_MAX_FACTS}を超過。"
             f"unverified・古い側はindex対象外(compact.py での統合を推奨)")
@@ -1434,35 +1481,43 @@ def build_index_body(project_key: str, model: str | None = None):
         f"json_build_object('id', id, 'status', status, "
         f"'date', to_char(obs, 'YYYY-MM-DD'), 'content', content) AS j "
         f"FROM (SELECT f.*, {observed_sql('f')} AS obs FROM current_facts f "
-        f"WHERE f.project_key={q(project_key)}) o "
+        f"WHERE f.project_key={q(project_key)} AND f.rule_section IS NULL) o "
         f"ORDER BY (status='verified') DESC, obs DESC "
         f"LIMIT {ENRICH_MAX_FACTS}) t;"
     ) or []
-    if not facts:
+    # 事実が無くなっても索引が残っていれば、取り下げた内容を配り続けないよう空の索引にする
+    if not facts and not rules and not index_path(project_key).is_file():
         return None
     facts_text = "\n".join(
         f"[{f['id']}][{f['status']}][{f['date']}] {f['content']}" for f in facts
     )[:800_000]
     title = "General index" if project_key == "general" else f"Index: {project_key}"
+    header = "<!-- 夜間バッチ生成。手動編集しない。indexとauto memoryが食い違う場合はより新しい情報を優先 -->"
+    # 決まりの分を先に取り、残りをLLMがまとめる索引に使う
+    max_chars = INDEX_GENERAL_MAX_CHARS - len(header) - len(rules) - len(title) - 8
+    max_bytes = INDEX_MAX_BYTES - len(rules.encode("utf-8"))
     md = ask_claude(
         ENRICH_PROMPT.format(title=title, max_lines=INDEX_MAX_LINES,
-                             limit=(f"{INDEX_GENERAL_MAX_CHARS}文字" if project_key == "general"
-                                    else f"{INDEX_MAX_BYTES}バイト(UTF-8)"), facts=facts_text),
+                             limit=(f"{max_chars}文字" if project_key == "general"
+                                    else f"{max_bytes}バイト(UTF-8)"), facts=facts_text)
+        + (RULES_NOTE.format(rules=rules) if rules else ""),
         f"enrich:{project_key}",
         model=model,
-    ).strip()
+    ).strip() if facts else f"# {title}"
     md = re.sub(r"^```(?:markdown)?\s*|\s*```$", "", md).strip()
-    header = "<!-- 夜間バッチ生成。手動編集しない。indexとauto memoryが食い違う場合はより新しい情報を優先 -->"
     if project_key == "general":
-        md = shorten_index(md, INDEX_GENERAL_MAX_CHARS - len(header) - 2, model)
+        md = shorten_index(md, max_chars, model)
+    if not md.startswith("# "):    # 題名が無いと、1行目が決まりの前に、残りが決まりの続きに見える
+        md = f"# {title}\n{md}"
     lines = md.splitlines()[:INDEX_MAX_LINES]  # 上限をコードでも強制
-    body = "\n".join([lines[0] if lines else f"# {title}", header] + lines[1:]) + "\n"
+    body = "\n".join([lines[0] if lines else f"# {title}", header]
+                     + ([rules, ""] if rules else []) + lines[1:]) + "\n"
     # CodexはAGENTS.mdの読み込みバイト上限(project_doc_max_bytes、既定32KiB)がある(Codex追補§3.3)。
     # 行数上限で通常は届かないが、超過に気づけるよう警告だけ出す
     if len(body.encode("utf-8")) > INDEX_MAX_BYTES:
         log(f"  WARN: index {project_key} が{INDEX_MAX_BYTES}バイトを超過"
             f"({len(body.encode('utf-8'))}B)。Codex側で切り詰められる可能性")
-    return body, len(lines)
+    return body, len(body.splitlines()) - 1
 
 
 def enrich(project_key: str) -> int:
@@ -2623,8 +2678,13 @@ def _saishinri_one(row: dict, run_id: int, model: str) -> set:
     human_memo = next((str(e.get("memo") or "") for e in reversed(logs)
                        if e.get("actor") == "human" and e.get("action") == "sashimodoshi"),
                       "") or "(メモなし)"
+    rule_ids = {int(f["id"]) for f in linked if is_rule(f["id"])}
+    if rule_ids:
+        log(f"  再審理 {row['doc_no']}: 決まり{sorted(rule_ids)}は対象にしない(rule.py で直す)")
     facts_text = "\n".join(
-        f"[{f['id']}][{'retired' if f['retired'] else f['status']}] {f['content'][:500]}"
+        f"[{f['id']}][{'retired' if f['retired'] else f['status']}]"
+        f"{'[決まり: ここでは訂正・撤回できない。必要なら memo に書く]' if int(f['id']) in rule_ids else ''}"
+        f" {f['content'][:500]}"
         for f in linked) or "(なし)"
     logs_text = "\n".join(
         f"{e['actor']} {e['action']}" + (f": {str(e['memo'])[:150]}" if e.get("memo") else "")
@@ -2640,7 +2700,7 @@ def _saishinri_one(row: dict, run_id: int, model: str) -> set:
         verdict = None
     if not isinstance(verdict, dict):
         verdict = {"actions": [], "memo": "応答形式不一致(是正なし。再度差し戻し可)"}
-    allowed_ids = {int(f["id"]) for f in linked if not f["retired"]}
+    allowed_ids = {int(f["id"]) for f in linked if not f["retired"]} - rule_ids
     touched: set = set()
     done: list = []
     for a in (verdict.get("actions") or []):
@@ -3117,9 +3177,13 @@ def drop_index_drafts(key: str, run_id: int):
 
 
 def require_schema():
-    """020 が無いと事実を登録できない。長い取り出しの後で落ちないよう、先に確かめる。"""
+    """020・021 が無いと事実の登録や索引づくりができない。長い取り出しの後で落ちないよう、
+    先に確かめる。"""
     if psql("SELECT (to_regclass('batch_retry') IS NOT NULL)::int;") != "1":
         raise RuntimeError("schema 020_observed_retry.sql が未適用")
+    if psql("SELECT count(*) FROM information_schema.columns WHERE table_name='current_facts' "
+            "AND column_name='rule_section';") != "1":
+        raise RuntimeError("schema 021_rules.sql が未適用")
 
 
 def publish(touched_keys: set, run_id: int, label: str, ringi_on: bool = False,
@@ -3163,6 +3227,8 @@ def publish(touched_keys: set, run_id: int, label: str, ringi_on: bool = False,
             failed.append(key)
             log(f"  WARN index {key}: {type(exc).__name__}: {exc}")
             continue
+        if ringi_on and not n and failed is not None and rule_pending(key):
+            failed.append(key)    # 改定が否決されると決まりの変更が載らないので、次の回にまた伺う
         log(f"  index {key}: {n} lines")
         index_lines += n
         released.append(key)
@@ -3217,8 +3283,10 @@ def main(trial: bool = False):
             "ORDER BY r.id) "
             f"FROM batch_retry r WHERE attempts < {MAX_RETRY_ATTEMPTS};")
         # やり直しだけで1回の量を超えないよう、古い順に入る分だけ流す(最初の1つは必ず流す)
-        while len(retries) > 1 and sum(r["n"] for r in retries) > MAX_TURNS_PER_RUN:
-            retries.pop()
+        # 索引だけのやり直し(0行)は量に響かないので外さない
+        sized = [r for r in retries if r["n"]]
+        while len(sized) > 1 and sum(r["n"] for r in sized) > MAX_TURNS_PER_RUN:
+            retries.remove(sized.pop())
         given_up = psql("SELECT string_agg(DISTINCT project_key, ', ') FROM batch_retry "
                         f"WHERE attempts >= {MAX_RETRY_ATTEMPTS};")
         if given_up:
@@ -3393,7 +3461,9 @@ def main(trial: bool = False):
                 f"run_id={run_id} WHERE id={retry_id};" if retry_id else
                 retry_row(project, t_lo, t_hi, s_lo, s_hi, err))
         # 事実は登録できているので、索引だけを次の回に作り直す(空の範囲のやり直しとして残す)
-        index_only = "turn_lo=turn_hi AND snap_lo=snap_hi"
+        # この回の途中で rule.py が予約した分は、索引に入っていないことがあるので残す
+        index_only = ("turn_lo=turn_hi AND snap_lo=snap_hi AND created_at < "
+                      f"(SELECT started_at FROM batch_runs WHERE id={run_id})")
         for k in sorted(touched_keys):
             if k not in failed_index:
                 retry_sql.append(f"DELETE FROM batch_retry WHERE project_key={q(k)} AND {index_only};")

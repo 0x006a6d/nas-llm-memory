@@ -34,6 +34,7 @@
 4. 夜間バッチが `claude -p` で生ログから事実を抽出し、検証を通ったものを facts 層に入れ、プロジェクト別の memory index (Markdown) を生成して設定リポジトリに push する
    - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
    - `batch/config.json` の `engine`・`endpoint`・`roles.verify` で、事実の取り出しだけを OpenAI 互換のローカルのサーバーに回せる。`push` を false にすると、索引を配布せず `batch/index-unpublished/` に置く (項目の説明は `nas/batch/config.example.json`)
+   - ユーザーの指示などの決まりは、印を付けた事実として `batch/rule.py` で登録する。要約に通さず、索引の先頭に文面のまま載せる。`index.md` は直接書かない (使い方は `rule.py` の冒頭)
 5. 各端末は次のセッション開始時に git pull で index を受け取る。Claude Code の CLAUDE.md から `@~/claude-config/memory/<key>/index.md` で注入する
 
 ## DB スキーマ (claude_memory)
@@ -94,7 +95,7 @@ for f in ingest/schema/001_init.sql ingest/schema/003_p2.sql \
          ingest/schema/014_miketsu.sql ingest/schema/015_kanribo.sql \
          ingest/schema/016_flags.sql ingest/schema/017_genpon.sql \
          ingest/schema/018_shakuran.sql ingest/schema/019_kessai_gate.sql \
-         ingest/schema/020_observed_retry.sql; do
+         ingest/schema/020_observed_retry.sql ingest/schema/021_rules.sql; do
   docker compose exec -T db psql -U claude -d claude_memory -v ON_ERROR_STOP=1 -f - < "$f"
 done
 ```
