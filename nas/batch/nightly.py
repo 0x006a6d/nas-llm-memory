@@ -40,12 +40,22 @@ import ringi
 SYSTEM_DIR = Path(os.environ.get("CLAUDE_SYSTEM_DIR", "/volume2/claude-system"))
 REPO_DIR = Path(os.environ.get("CLAUDE_REPO_DIR", str(Path.home() / "claude-config")))
 INDEX_MAX_LINES = 150          # 設計書§6.1-4(実測で調整)
-INDEX_MAX_BYTES = 30_000       # Codexのproject_doc_max_bytes既定(32KiB)より安全側(追補§3.3)
+INDEX_MAX_BYTES = 60_000       # Codexのproject_doc_max_bytesを全端末65536へ揃えた上での上限
+# 2026-09-04: 30_000ではgeneral(facts 1628件)を8分の1に畳むことになり、
+# 3回引いて毎回同じ8項目(端末固有の構成・バージョン・パス)が落ちた。
+# プロンプトで「落とすな」と指示しても改善せず、圧縮率そのものが原因だったため上限を拡大。
 TURN_SNIPPET_CHARS = 1500      # 1ターンあたりの最大文字数
 PROJECT_BUDGET_CHARS = 80_000  # verify 1回あたりのturnsプロンプト上限
 MEMORY_BUDGET_CHARS = 20_000   # verify 1回あたりのauto memoryプロンプト上限
 FETCH_LIMIT = 300              # 1クエリで取るturns行数
 CLAUDE_TIMEOUT = 1800          # claude 1呼び出しの上限秒
+MAX_TURNS_PER_RUN = 10_000     # 定常バッチ1回で処理するturnsの上限(行数)。
+# 2026-12-07: 端末の送信が3か月止まり、届いた53,306ターンを1回で処理すると取り出しだけで
+# 7〜14時間かかり、1プロジェクトの失敗で全部やり直しになるため、数回に分けて処理する。
+
+# 定常バッチの処理位置を持つrun。skill_scoutも自分の処理位置をwatermark_turn_idに書くため、
+# 混ぜると、上限で区切って遅れている間に未処理のturnsを飛ばす
+WATERMARK_RUNS = "status='success' AND coalesce(notes, '') NOT LIKE 'skill-scout%'"
 
 GIT_ENV = ["-c", "user.name=nightly-batch", "-c", "user.email=nightly@nas.local"]
 
@@ -60,6 +70,17 @@ try:
 except (OSError, ValueError):
     BATCH_CONFIG = {}
 BATCH_MODEL = str(BATCH_CONFIG.get("model") or "")
+# 推論エンジンの切替。"claude"(既定)=従来のclaude CLI、"llama-server"=OpenAI互換HTTP。
+# ローカル推論はセッション上限もコストも無いので、大量バックログの蒸留に使う。
+BATCH_ENGINE = str(BATCH_CONFIG.get("engine") or "claude")
+# 配布(commit & push)の可否。false にすると index は生成するが配布しない。
+# ENRICH の出力に再現性が無い間、劣化したindexが全端末へ流れる経路を塞ぐため
+# (2026-09-02: 同一入力で29KB完全版と12.6KB欠落版が出た)。
+PUBLISH_PUSH = BATCH_CONFIG.get("push", True) is True   # "false"等の書き間違いでは配布しない
+LLM_ENDPOINT = str(BATCH_CONFIG.get("endpoint") or "")
+LLM_MAX_TOKENS = int(BATCH_CONFIG.get("max_tokens") or 12288)
+LLM_RETRIES = int(BATCH_CONFIG.get("llm_retries") or 3)     # 空応答・通信断の再試行
+JSON_RETRIES = int(BATCH_CONFIG.get("json_retries") or 2)   # 応答内JSON破損の再試行
 
 
 # ---------------------------------------------------------------- DB(psql経由・依存なし)
@@ -110,16 +131,89 @@ def _log_usage(label: str, envelope: dict) -> None:
         f" out={u.get('output_tokens', 0)} cost={cost}")
 
 
-def ask_claude(prompt: str, label: str, model: str | None = None) -> str:
+class LlamaTimeout(RuntimeError):
+    """llama-serverが時間内に返さなかった。呼び出し側で重ねて問い直さない。"""
+
+
+def _whole_json(text: str) -> str:
+    """全体が1つのJSON(コードフェンスは可)ならそのまま、違えば空文字を返す。"""
+    m = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", text, re.DOTALL)
+    try:
+        json.loads(m.group(1) if m else text)
+    except json.JSONDecodeError:
+        return ""
+    return text
+
+
+def _ask_llama(prompt: str, label: str, system: str = "") -> str:
+    """llama-server(OpenAI互換)へのHTTP呼び出し。ask_claudeと同じ契約でテキストを返す。
+
+    modelは送らない: 単一モデル常駐のサーバに専決規程のモデル名を渡すと弾かれるため。
+    空応答(実測で1割程度発生する)と通信断はここでLLM_RETRIES回まで問い直す。
+    """
+    import http.client
+    import urllib.error
+    import urllib.request
+    last, timed_out = None, False
+    for attempt in range(1, LLM_RETRIES + 1):
+        msgs = [{"role": "system", "content": system}] if system else []
+        body = {"messages": msgs + [{"role": "user", "content": prompt}],
+                "max_tokens": LLM_MAX_TOKENS, "temperature": 0.2}
+        req = urllib.request.Request(
+            LLM_ENDPOINT, data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=CLAUDE_TIMEOUT) as r:
+                res = json.loads(r.read().decode("utf-8"))
+        except (urllib.error.URLError, http.client.HTTPException, OSError,
+                json.JSONDecodeError) as exc:
+            last = f"{type(exc).__name__}: {exc}"
+            timed_out = isinstance(exc, TimeoutError) or isinstance(
+                getattr(exc, "reason", None), TimeoutError)
+            log(f"  WARN llama-server 呼び出し失敗({label}) {attempt}/{LLM_RETRIES}: {last}")
+            continue
+        timed_out = False
+        ch = (res.get("choices") or [{}])[0]
+        msg = ch.get("message") or {}
+        text = msg.get("content") or ""
+        if not text.strip() and ch.get("finish_reason") == "stop":
+            # (途中で切れた思考は書きかけなので答えとして使わない。O-291)
+            # 思考チャンネルが終端せず本文が空で返る場合の保険(2026-09-02実測)。
+            # サーバ側は --reasoning-budget 0 で思考を切ってあるが、設定が
+            # 戻ったときに静かに空応答を量産しないよう、こちらでも拾う
+            # ただし思考の文に混じった [] や [123] を答えと読まないよう、全体がJSONのときだけ使う
+            text = _whole_json(msg.get("reasoning_content") or "")
+        u = res.get("usage") or {}
+        log(f"  claude-usage {label}: model={res.get('model', '?')}"
+            f" in={u.get('prompt_tokens', 0)} cache_w=0 cache_r=0"
+            f" out={u.get('completion_tokens', 0)} cost=$0.0000")
+        # 上限で切れた応答は、候補の一部だけがJSONとして読めてしまうことがあるので使わない
+        if text.strip() and ch.get("finish_reason") != "length":
+            return text
+        last = f"empty or cut text (finish_reason={ch.get('finish_reason')})"
+        log(f"  WARN llama-server の応答が空か途中で切れている({label}) {attempt}/{LLM_RETRIES}: 問い直す")
+    raise (LlamaTimeout if timed_out else RuntimeError)(f"llama-server failed ({label}): {last}")
+
+
+def ask_claude(prompt: str, label: str, model: str | None = None,
+               local_system: str = "") -> str:
     """全ツール無効のヘッドレスclaude。応答テキストを返す。
 
     model: 専決規程(config.jsonのroles)で役割ごとに差し替える。
     None=共通設定BATCH_MODEL(従来挙動)、空文字=明示的にCLIデフォルト。
     """
+    m = BATCH_MODEL if model is None else model
+    # 役割ごとにエンジンを振り分ける: モデル名が claude-* ならAPI(CLI)、
+    # それ以外はローカルのllama-server。
+    # VERIFY/ORGANIZEはローカルで足りる(2026-09-02実測: 604回・失敗0)が、
+    # ENRICH(index執筆)は数千件の事実を漏らさず構造化する必要があり、
+    # ローカルモデルは要約に畳んでしまう(1162件→3.4KB、端末別見出しと固有名が消失)。
+    # そのためENRICHだけAPIへ回す。呼び出しはプロジェクトごとに1回で量は小さい。
+    if BATCH_ENGINE == "llama-server" and m and not str(m).startswith("claude-"):
+        return _ask_llama(prompt, label, local_system)
     cmd = ["claude", "-p", "--output-format", "json",
            "--disallowedTools", "*",
            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
-    m = BATCH_MODEL if model is None else model
     if m:
         cmd += ["--model", m]
     envelope = None
@@ -178,21 +272,31 @@ def extract_json(text: str, label: str):
     return obj
 
 
-def ask_claude_json(prompt: str, label: str, model: str | None = None):
-    """ask_claude + extract_json。応答内のJSONが壊れていたら1度だけ問い直す。
+def ask_claude_json(prompt: str, label: str, model: str | None = None,
+                    local_system: str = "", check=None):
+    """ask_claude + extract_json。呼び出しの失敗か応答内のJSON破損ならJSON_RETRIES回まで試す。
 
     外側のSDK envelope破損はask_claudeが自分で問い直す。こちらはモデルが書いた
     中身のJSON破損(途中で切れた配列等。run 37/41がこれで全体FAILEDになった)への
-    同じ扱い。2度目も壊れていたら諦めて例外を投げる。
+    同じ扱い。最後の回も失敗したら諦めて例外を投げる。
+    check: 取り出したJSONを受け取り、形が違えばRuntimeErrorを投げる関数(これも問い直す)。
     """
-    out = ask_claude(prompt, label, model=model)
-    try:
-        return extract_json(out, label)
-    except (json.JSONDecodeError, RuntimeError) as exc:
-        log(f"  WARN claude応答内のJSONが壊れている({label}): 問い直す "
-            f"({type(exc).__name__}: {str(exc)[:120]})")
-        out = ask_claude(prompt, label, model=model)
-        return extract_json(out, label)
+    last = None
+    for attempt in range(1, JSON_RETRIES + 1):
+        try:
+            out = ask_claude(prompt, label, model=model, local_system=local_system)
+            obj = extract_json(out, label)
+            if check:
+                check(obj)
+            return obj
+        except LlamaTimeout:
+            raise                 # 1回が長いので、_ask_llamaの再試行に重ねない
+        except (json.JSONDecodeError, RuntimeError) as exc:
+            last = exc
+            log(f"  WARN claude応答内のJSONが壊れている({label}) "
+                f"{attempt}/{JSON_RETRIES}: 問い直す "
+                f"({type(exc).__name__}: {str(exc)[:120]})")
+    raise last
 
 
 # ---------------------------------------------------------------- プロンプト
@@ -291,7 +395,14 @@ ENRICH_PROMPT = """以下の事実リストから、Claude Codeのセッショ�
 ## 未検証(注意付き)
 
 規則:
-- {max_lines}行以内。簡潔な箇条書き。重要度順
+- {max_lines}行以内、かつ全体で{max_bytes}バイト(UTF-8)以内。簡潔な箇条書き。重要度順
+- 上限に収まらないときは、項目を丸ごと削るのではなく各行の記述を圧縮して収める。
+  「直近の決定事項」の規範(ユーザーの指示・好み・禁止事項)は最優先で残す
+- 固有名詞・パス・コマンド・バージョン番号・IPアドレス・数値は、抽象化せずそのまま残す。
+  これらは後から思い出せない情報で、一般化すると価値が失われる
+  (「ROCm版torchを使用」ではなく「~/torch-rocm の torch 2.13.0+rocm7.2」と書く)
+- 同じ対象について食い違う記述があるときは、日付[YYYY-MM-DD]が新しい方だけを採用し、
+  古い方は書かない。環境が入れ替わった場合に古い構成を残すと誤誘導になる
 - 事実の内容だけを書く。メタな説明や前置きは不要
 - status=unverified の事実は「未検証」セクションへ
 - このindexは全端末(WSL/Mac/NAS等)に配布される。端末固有の事実は端末名を残し、
@@ -419,6 +530,19 @@ def make_chunks(turns: list, memories: list) -> list:
     return list(zip(turn_chunks, mem_chunks))
 
 
+def known_index() -> str:
+    """配布済みの general 索引。ローカルのモデルの取り出しに渡す(O-290)。
+
+    claude CLI は ~/.claude/CLAUDE.md 経由でこの索引を読むが、llama-server には渡らない。
+    渡さないと、会話に読み込まれた索引の文をそのまま新しい事実として拾う(実測 90件中32件)。
+    """
+    try:
+        return index_path("general").read_text(encoding="utf-8")
+    except OSError as exc:
+        log(f"  WARN 索引を読めないため索引なしで取り出す: {exc}")
+        return ""
+
+
 def verify_project(project: str, turns: list, memories: list, run_id: int,
                    model: str | None = None, label_prefix: str = "verify"):
     turn_ids = {t["id"] for t in turns}
@@ -431,10 +555,18 @@ def verify_project(project: str, turns: list, memories: list, run_id: int,
         f"({m['file_path']})\n{m['content'][:TURN_SNIPPET_CHARS]}" for m in memories
     ) or "(なし)"
 
+    def check(obj):
+        if not isinstance(obj, list) or (obj and not any(isinstance(c, dict) for c in obj)):
+            # 文中の[123]等を答えと取り違えると、候補0件の成功になってturnsを失う
+            raise RuntimeError(f"verify応答の形式不一致({project}): {str(obj)[:120]}")
+
     candidates = ask_claude_json(
         VERIFY_PROMPT.format(project=project, turns=turns_text, memories=mem_text),
         f"{label_prefix}:{project}",
-        model=model,
+        # 指定が無ければ roles.verify(未定義なら共通の model)。local_system はローカルのときだけ使う
+        model=ringi.model_for(BATCH_CONFIG, "verify") if model is None else model,
+        local_system=known_index(),
+        check=check,
     )
     valid = []
     for c in candidates:
@@ -452,7 +584,12 @@ def verify_project(project: str, turns: list, memories: list, run_id: int,
 
 ORGANIZE_SHORTLIST_K = 10        # 追補§2: dedupは実効3〜5件で足りる想定だがrecall側に倒す
 ORGANIZE_BUDGET_CHARS = 50_000   # 二段目1プロンプトのブロック上限(超えたら候補列を分割)
-ENRICH_MAX_FACTS = 300           # 追補§5: ENRICH入力の上限件数(60KBに収まる実測値の初期値)
+ENRICH_MAX_FACTS = 4000          # 追補§5: ENRICH入力の上限件数。
+# 2026-09-02: 300のままだと、大量蒸留した日に新しい事実だけで上限が埋まり、
+# 恒常規範を含む過去の事実が丸ごとindexから消える(general 1162件中300件しか載らず
+# 上位300が全て当日分になった)ため、切り捨てが起きない値まで引き上げる。
+# 本文は build_index_body で80万字までに切る(40万字で約28万トークンの実測。
+# roles.enrich には100万トークンのコンテキストを持つモデルを使う)。
 
 _PGROONGA_OK = None
 
@@ -1048,6 +1185,41 @@ def _judge_flat(key: str, cands: list, rule: str, default: dict):
     return decisions, allowed, f"flat existing={len(existing)}"
 
 
+def observed_sql(a: str) -> str:
+    """事実の日付(根拠のターンの最も新しい時刻)を求めるSQL式。aはfactsの別名。
+
+    created_atは登録した時刻なので、溜まった古い会話を後から処理すると古い内容が
+    新しく見える。根拠の無い事実と人手の登録・訂正(manual・dashboard)はcreated_atを使う。
+    compactの統合は根拠の和集合しか残らないため、統合の元を遡って人手の登録の日付も見る。
+    """
+    def by_hand(x):
+        return f"({x}.created_by LIKE 'manual%' OR {x}.created_by LIKE 'dashboard-%')"
+    return (
+        f"(CASE WHEN {by_hand(a)} THEN {a}.created_at "
+        f"ELSE least({a}.created_at, coalesce(greatest("
+        f"(SELECT max(t.ts) FROM turns t WHERE t.id = ANY({a}.provenance)), "
+        f"CASE WHEN {a}.created_by LIKE 'compact-%' THEN "
+        f"(WITH RECURSIVE up(id) AS ("
+        f"SELECT p.id FROM facts p "
+        f"WHERE (p.id = {a}.replaces OR p.retired_by = {a}.id) AND p.id <> {a}.id "
+        f"UNION SELECT p.id FROM up JOIN facts u ON u.id = up.id AND u.created_by LIKE 'compact-%' "
+        f"JOIN facts p ON (p.id = u.replaces OR p.retired_by = u.id) AND p.id <> u.id) "
+        f"SELECT max(p.created_at) FROM up JOIN facts p ON p.id = up.id "
+        f"WHERE {by_hand('p')} OR cardinality(p.provenance) = 0) END"
+        f"), {a}.created_at)) END)"
+    )
+
+
+def is_older_than_fact(provenance: list, fact_id: int) -> bool:
+    """候補の根拠の会話が、既存の事実の日付より古いか。根拠の無い候補は今の情報とみなす。"""
+    if not provenance:
+        return False
+    ids = ",".join(str(int(p)) for p in provenance)
+    return psql(
+        f"SELECT coalesce((SELECT max(ts) FROM turns WHERE id IN ({ids})) < {observed_sql('f')}, false)::int "
+        f"FROM facts f WHERE f.id = {int(fact_id)};") == "1"
+
+
 def insert_fact(key: str, c: dict, d: dict, allow: set, run_id: int):
     """1候補をfactsへ挿入(fact_edges・extends引き継ぎ込み)。返り値 (fact_id, replaced, n_ext)。
 
@@ -1122,7 +1294,7 @@ def organize_and_insert(project: str, candidates: list, run_id: int,
         else:
             decisions, allowed, stats = _judge_flat(key, cands, rule, default)
 
-        n_new = n_rep = n_skip = n_ext = 0
+        n_new = n_rep = n_skip = n_ext = n_old = 0
         for c, d, allow in zip(cands, decisions, allowed):
             if not isinstance(d, dict) or d.get("action") != "insert":
                 dropped += 1
@@ -1135,6 +1307,14 @@ def organize_and_insert(project: str, candidates: list, run_id: int,
                 dropped += 1
                 n_skip += 1
                 continue
+            rep = d.get("replaces")
+            if isinstance(rep, int) and rep in allow and is_older_than_fact(c["provenance"], rep):
+                # 溜まった古い会話の候補で、より新しい会話に基づく事実を置き換えない。
+                # 並存させると矛盾が残るので、バックフィルと同じく候補ごとskipする
+                dropped += 1
+                n_skip += 1
+                n_old += 1
+                continue
             _, replaced, ext_n = insert_fact(key, c, d, allow, run_id)
             inserted += 1
             n_ext += ext_n
@@ -1144,7 +1324,7 @@ def organize_and_insert(project: str, candidates: list, run_id: int,
                 n_new += 1
         # 観測性(追補§7): shortlist_avgがKに張り付けばrecall懸念、emptyが常に候補数なら検索故障
         log(f"  organize {key}: candidates={len(cands)} {stats} "
-            f"insert={n_new} replace={n_rep} skip={n_skip} extends={n_ext}")
+            f"insert={n_new} replace={n_rep} skip={n_skip} extends={n_ext} older={n_old}")
     return inserted, dropped
 
 
@@ -1165,21 +1345,23 @@ def build_index_body(project_key: str, model: str | None = None):
             f"unverified・古い側はindex対象外(compact.py での統合を推奨)")
     facts = psql_json(
         f"SELECT json_agg(j ORDER BY vr DESC, ca DESC) FROM ("
-        f"SELECT (status='verified')::int AS vr, created_at AS ca, "
+        f"SELECT (status='verified')::int AS vr, obs AS ca, "
         f"json_build_object('id', id, 'status', status, "
-        f"'date', to_char(created_at, 'YYYY-MM-DD'), 'content', content) AS j "
-        f"FROM current_facts WHERE project_key={q(project_key)} "
-        f"ORDER BY (status='verified') DESC, created_at DESC "
+        f"'date', to_char(obs, 'YYYY-MM-DD'), 'content', content) AS j "
+        f"FROM (SELECT f.*, {observed_sql('f')} AS obs FROM current_facts f "
+        f"WHERE f.project_key={q(project_key)}) o "
+        f"ORDER BY (status='verified') DESC, obs DESC "
         f"LIMIT {ENRICH_MAX_FACTS}) t;"
     ) or []
     if not facts:
         return None
     facts_text = "\n".join(
         f"[{f['id']}][{f['status']}][{f['date']}] {f['content']}" for f in facts
-    )[:60_000]
+    )[:800_000]
     title = "General index" if project_key == "general" else f"Index: {project_key}"
     md = ask_claude(
-        ENRICH_PROMPT.format(title=title, max_lines=INDEX_MAX_LINES, facts=facts_text),
+        ENRICH_PROMPT.format(title=title, max_lines=INDEX_MAX_LINES,
+                             max_bytes=INDEX_MAX_BYTES, facts=facts_text),
         f"enrich:{project_key}",
         model=model,
     ).strip()
@@ -1196,8 +1378,14 @@ def build_index_body(project_key: str, model: str | None = None):
 
 
 def enrich(project_key: str) -> int:
-    """current_facts → index.md 生成(従来経路)。生成行数を返す(0=事実なしでスキップ)。"""
-    built = build_index_body(project_key)
+    """current_facts → index.md 生成(従来経路)。生成行数を返す(0=事実なしでスキップ)。
+
+    2026-09-02: 従来経路が roles.enrich を無視して共通modelへ落ちていた。
+    index執筆はローカルモデルでは要約に畳まれるため、ringiの有無に関わらず
+    専決規程(roles.enrich)を適用する。
+    """
+    built = build_index_body(project_key,
+                             model=ringi.model_for(BATCH_CONFIG, "enrich"))
     if built is None:
         return 0
     body, n_lines = built
@@ -1334,7 +1522,7 @@ def trial_project(project: str, chunks: list, baseline: list, run_id: int,
     欠測させないため。見送ったモデルは記録に残す)。
     """
     settings = ringi.ringi_settings(BATCH_CONFIG)
-    base_key = base_model or BATCH_MODEL or "(cli-default)"
+    base_key = base_model or ringi.model_for(BATCH_CONFIG, "verify") or "(cli-default)"
     results = {base_key: baseline}
     skipped = []
     for m in settings["trial_models"]:
@@ -2747,6 +2935,48 @@ def pull_repo():
                    check=True, capture_output=True, timeout=60)
 
 
+UNPUBLISHED_DIR = SYSTEM_DIR / "batch" / "index-unpublished"
+
+
+def withhold_index(keys: list):
+    """生成したindexを配布せず、作業ツリーからも取り除く(点検用の写しだけ残す)。
+
+    push無効時に生成物を作業ツリーへ残すと、次のrunの先頭のpull_repo()が
+    「Your local changes to the following files would be overwritten by merge」で
+    中止する。pull_repo()はrun_id発行より前なのでfail()のrepo補償(reset_repo)も
+    走らず、以後のnightly/backfill/skill_scoutが恒久的に止まる
+    (2026-09-11〜10-07に27晩欠測した原因)。
+    触るのは今回生成したindexのパスだけで、他が置いた作業ツリーの変更には手を出さない。
+    """
+    rel = []
+    for key in keys:
+        path = index_path(key)
+        if not path.is_file():
+            continue
+        dest = UNPUBLISHED_DIR / path.parent.name / path.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(path.read_bytes())
+        rel.append(str(path.relative_to(REPO_DIR)))
+    if not rel:
+        return
+    subprocess.run(["git", "-C", str(REPO_DIR), "reset", "-q", "--"] + rel,
+                   check=True, capture_output=True, timeout=60)
+    # 追跡済みはHEADへ戻し、新規keyのindexは消す(追跡済みはcleanの対象外)
+    listed = subprocess.run(["git", "-C", str(REPO_DIR), "ls-files", "-z", "--"] + rel,
+                            check=True, capture_output=True, text=True, timeout=60)
+    tracked = [p for p in listed.stdout.split("\0") if p]
+    if tracked:
+        subprocess.run(["git", "-C", str(REPO_DIR), "checkout", "-q", "--"] + tracked,
+                       check=True, capture_output=True, timeout=60)
+    subprocess.run(["git", "-C", str(REPO_DIR), "clean", "-qf", "--"] + rel,
+                   check=True, capture_output=True, timeout=60)
+    for key in keys:              # 新規keyの空ディレクトリを残さない
+        try:
+            index_path(key).parent.rmdir()
+        except OSError:
+            pass
+
+
 def publish(touched_keys: set, run_id: int, label: str, ringi_on: bool = False) -> int:
     """ENRICH(index再生成)と配布(commit & push)。index行数の合計を返す。
 
@@ -2755,19 +2985,27 @@ def publish(touched_keys: set, run_id: int, label: str, ringi_on: bool = False) 
     直接施行(過去分の蒸留・既決事実の週次整理は新規決裁を要しない)。
     """
     index_lines = 0
+    written = []                  # 今回indexを書いたkey(事実なし・改定の否決は0行で返る)
     for key in sorted(touched_keys):
         n = enrich_ringi(key, run_id) if ringi_on else enrich(key)
         log(f"  index {key}: {n} lines")
         index_lines += n
+        if n:
+            written.append(key)
     if touched_keys:
         subprocess.run(["git", "-C", str(REPO_DIR), "add", "memory"], check=True, timeout=60)
         diff = subprocess.run(["git", "-C", str(REPO_DIR), "diff", "--cached", "--quiet"], timeout=60)
         if diff.returncode != 0:
-            subprocess.run(["git", "-C", str(REPO_DIR)] + GIT_ENV +
-                           ["commit", "-q", "-m", f"{label} run {run_id}: index更新 ({', '.join(sorted(touched_keys))})"],
-                           check=True, timeout=60)
-            subprocess.run(["git", "-C", str(REPO_DIR), "push", "-q"], check=True, timeout=120)
-            log("  pushed")
+            if not PUBLISH_PUSH:
+                withhold_index(written)
+                log(f"  push無効(config.push=false): indexは配布せず "
+                    f"{UNPUBLISHED_DIR} へ退避(作業ツリーはHEADへ戻した)")
+            else:
+                subprocess.run(["git", "-C", str(REPO_DIR)] + GIT_ENV +
+                               ["commit", "-q", "-m", f"{label} run {run_id}: index更新 ({', '.join(sorted(touched_keys))})"],
+                               check=True, timeout=60)
+                subprocess.run(["git", "-C", str(REPO_DIR), "push", "-q"], check=True, timeout=120)
+                log("  pushed")
     return index_lines
 
 
@@ -2789,9 +3027,13 @@ def main(trial: bool = False):
         pull_repo()
 
         wm = psql("SELECT coalesce(max(watermark_turn_id),0), coalesce(max(watermark_snapshot_id),0) "
-                  "FROM batch_runs WHERE status='success';").split("|")
+                  f"FROM batch_runs WHERE {WATERMARK_RUNS};").split("|")
         wm_turn, wm_snap = int(wm[0]), int(wm[1])
-        max_turn = int(psql("SELECT coalesce(max(id),0) FROM turns;"))
+        # 1回の量を区切る。残りは次の回が処理位置の続きから拾う。
+        # idには欠番があるので、idの差ではなく実在する行数で数える
+        max_turn = int(psql(
+            f"SELECT coalesce(max(id), {wm_turn}) FROM (SELECT id FROM turns "
+            f"WHERE id > {wm_turn} ORDER BY id LIMIT {MAX_TURNS_PER_RUN}) t;"))
         max_snap = int(psql("SELECT coalesce(max(id),0) FROM auto_memory_snapshots;"))
 
         run_id = int(psql(f"INSERT INTO batch_runs (status, notes) VALUES ('running', 'P2') RETURNING id;"))
@@ -3020,7 +3262,7 @@ def extend_watermark(yes: bool = False):
     max_s = int(psql("SELECT coalesce(max(id),0) FROM auto_memory_snapshots;"))
     # 定常バッチの実効watermark(turns/snapshots両方)。未処理=これより上
     eff = psql("SELECT coalesce(max(watermark_turn_id),0), coalesce(max(watermark_snapshot_id),0) "
-               "FROM batch_runs WHERE status='success';").split("|")
+               f"FROM batch_runs WHERE {WATERMARK_RUNS};").split("|")
     eff_t, eff_s = max(wm_t, int(eff[0])), max(wm_s, int(eff[1]))
     if max_t <= eff_t and max_s <= eff_s:
         print("拡張対象がありません(watermark以降の未処理データなし)")
@@ -3081,7 +3323,7 @@ def backfill_boundary():
                "ORDER BY id LIMIT 1;")
     if not row:
         row = psql("SELECT coalesce(watermark_turn_id,0), coalesce(watermark_snapshot_id,0) "
-                   "FROM batch_runs WHERE status='success' ORDER BY id LIMIT 1;")
+                   f"FROM batch_runs WHERE {WATERMARK_RUNS} ORDER BY id LIMIT 1;")
     if not row:
         return None
     t, s = row.split("|")

@@ -54,7 +54,7 @@ class Harness:
             return str(self.fact_seq)
         return ""
 
-    def fake_ask(self, prompt, label, model=None):
+    def fake_ask(self, prompt, label, model=None, local_system="", check=None):
         self.asks.append((label, model, prompt))
         kind = label.split(":")[0]
         return json.dumps(self.scripts[kind].pop(0), ensure_ascii=False)

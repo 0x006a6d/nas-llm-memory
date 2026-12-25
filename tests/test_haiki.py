@@ -50,7 +50,9 @@ class TestDisposeSql(unittest.TestCase):
         """watermarkを持つ最新の成功runは消さない(消すと収集が巻き戻る)。"""
         sql = kanribo.dispose_sql(rec(category="unyou-run", location="DB batch_runs"), 5)
         self.assertIn("DELETE FROM batch_runs", sql)
-        self.assertIn("max(watermark_turn_id)", sql)
+        self.assertIn("max(w.watermark_turn_id)", sql)
+        # 夜間バッチとskill_scoutの処理位置は別々に残す
+        self.assertEqual(sql.count("LIKE 'skill-scout%'"), 2)
         self.assertIn("b.finished_at IS NOT NULL", sql)  # 実行中のrunは消さない
 
     def test_generic_delete_is_range_and_key_bound(self):

@@ -31,6 +31,8 @@
 2. sender がスプールの未送信分を ingest API に POST する。at-least-once 送達で、重複は DB 側の `UNIQUE(session_id, message_uuid)` が吸収する
 3. ingest は正規表現 (`ingest/redact_patterns.json`) で API キーや秘密鍵をマスクしてから保存する
 4. 夜間バッチが `claude -p` で生ログから事実を抽出し、検証を通ったものを facts 層に入れ、プロジェクト別の memory index (Markdown) を生成して設定リポジトリに push する
+   - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
+   - `batch/config.json` の `engine`・`endpoint`・`roles.verify` で、事実の取り出しだけを OpenAI 互換のローカルのサーバーに回せる。`push` を false にすると、索引を配布せず `batch/index-unpublished/` に置く (項目の説明は `nas/batch/config.example.json`)
 5. 各端末は次のセッション開始時に git pull で index を受け取る。Claude Code の CLAUDE.md から `@~/claude-config/memory/<key>/index.md` で注入する
 
 ## DB スキーマ (claude_memory)

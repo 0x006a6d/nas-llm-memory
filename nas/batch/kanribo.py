@@ -245,7 +245,10 @@ def dispose_sql(f: dict, draft_id: int) -> str:
             f"AND coalesce(b.project_key, 'general') = {q(key)} "
             f"AND b.finished_at IS NOT NULL "
             f"AND (b.watermark_turn_id IS NULL OR b.watermark_turn_id < "
-            f"(SELECT max(watermark_turn_id) FROM batch_runs WHERE status = 'success')) "
+            # 処理位置は夜間バッチとskill_scoutが別々に持つ。種類ごとに最新のrunを残す
+            f"(SELECT max(w.watermark_turn_id) FROM batch_runs w WHERE w.status = 'success' "
+            f"AND (coalesce(w.notes, '') LIKE 'skill-scout%') "
+            f"= (coalesce(b.notes, '') LIKE 'skill-scout%'))) "
             f"RETURNING b.id) SELECT count(*) FROM d;"
         )
     return (

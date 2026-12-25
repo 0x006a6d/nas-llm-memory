@@ -5,6 +5,7 @@ usage: purge.py --project <project_key> [--yes]
 
 該当project_keyの行を turns / raw_payloads / auto_memory_snapshots / facts /
 backfill_progress から削除し、配布リポジトリの memory/<dir>/ を撤去してpushする。
+配布前のindexの写し(batch/index-unpublished/<dir>/)も消す。
 append-only原則の例外その2(redactと並ぶ)として、操作ログを purge.log に残す。
 
 注意:
@@ -25,7 +26,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nightly import (GIT_ENV, REPO_DIR, SYSTEM_DIR, acquire_lock,
+from nightly import (GIT_ENV, REPO_DIR, SYSTEM_DIR, UNPUBLISHED_DIR, acquire_lock,
                      project_dir_name, psql, psql_json, pull_repo, q)
 
 sys.path.insert(0, str(SYSTEM_DIR / "ingest"))
@@ -83,11 +84,16 @@ def main():
         print(f"FAILED: 不正なindexパス: {index_dir}", file=sys.stderr)
         sys.exit(1)
 
+    # push無効の間に退避した、配布前のindexの写し
+    withheld_dir = UNPUBLISHED_DIR / index_dir.name
+
     print(f"purge対象 project_key={key}")
     print(f"  turns={n_turns} raw_payloads={len(raw_ids)} "
           f"auto_memory={n_mem} facts={n_facts} "
-          f"index_dir={'あり' if index_dir.is_dir() else 'なし'}")
-    if n_turns + n_mem + n_facts + len(raw_ids) == 0 and not index_dir.is_dir():
+          f"index_dir={'あり' if index_dir.is_dir() else 'なし'} "
+          f"未配布の写し={'あり' if withheld_dir.is_dir() else 'なし'}")
+    if n_turns + n_mem + n_facts + len(raw_ids) == 0 and not index_dir.is_dir() \
+            and not withheld_dir.is_dir():
         print("対象がありません")
         return
     if n_general:
@@ -115,6 +121,9 @@ DELETE FROM raw_payloads WHERE id IN ({raw_list});
 DELETE FROM backfill_progress WHERE project_key={q(key)};
 COMMIT;
 """)
+
+    if withheld_dir.is_dir():
+        shutil.rmtree(withheld_dir)
 
     # 配布済みindexの撤去(DB削除がcommit済みでgit操作だけ失敗した場合も、
     # 再実行すればここに到達して撤去をやり直せる)
