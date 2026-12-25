@@ -91,8 +91,8 @@ function batchWarnings() {
     { kind: "nightly", label: "nightly(編さん)", staleH: 30 },
     // backfill は移行期間のみのジョブ。crontab から外した後の欠測は正常なので staleness は見ない
     { kind: "backfill", label: "backfill", staleH: null },
-    { kind: "edges", label: "edges(補足関係)", staleH: 30 },
-    { kind: "skill-scout", label: "skill-scout(スキル候補)", staleH: 30 },
+    { kind: "edges", label: "edges(補足関係)", staleH: 48 },
+    { kind: "skill-scout", label: "skill-scout(スキル候補)", staleH: 48 },
     { kind: "compact", label: "compact(週次統合)", staleH: 8 * 24 },
   ];
   for (const j of jobs) {
@@ -111,14 +111,15 @@ function batchWarnings() {
         text: `${j.label}: 最新 run ${last.id} が失敗 — ${lastNotes.slice(0, 160) || "(メモなし)"}` });
     } else if (last.status === "partial") {
       out.push({ kind: "warn", tag: "部分成功",
-        text: `${j.label}: 最新 run ${last.id} は一部プロジェクトが失敗 — ${lastNotes.slice(0, 160)}。成功分は反映済み、watermarkは進めず翌晩やり直します。` });
+        text: `${j.label}: 最新 run ${last.id} は一部プロジェクトが失敗 — ${lastNotes.slice(0, 160)}。成功分は反映済みです。失敗した分だけを次の回でやり直します。` });
     } else if (last.status === "running" &&
                now - Date.parse(last.started_at) > 12 * 3600 * 1000) {
       out.push({ kind: "warn", tag: "バッチ滞留",
         text: `${j.label}: run ${last.id} が12時間以上 running のままです(途中死の可能性。ログを確認して手動再実行)。` });
     }
     if (j.staleH != null) {
-      const okRow = rows.find((b) => b.status === "success");
+      // 一部が失敗した回も処理は進んでいる(失敗した分は上の「部分成功」で知らせる)
+      const okRow = rows.find((b) => b.status === "success" || b.status === "partial");
       if (!okRow) {
         out.push({ kind: "warn", tag: "成功実績なし",
           text: `${j.label}: 直近${runs.length}件の記録に成功がありません。` });

@@ -73,6 +73,7 @@ def main():
     n_mem = int(psql(f"SELECT count(*) FROM auto_memory_snapshots WHERE project_key={q(key)};"))
     n_facts = int(psql(f"SELECT count(*) FROM facts WHERE project_key={q(key)};"))
     raw_ids = collect_raw_ids(key)
+    n_retry = int(psql(f"SELECT count(*) FROM batch_retry WHERE project_key={q(key)};"))
     n_general = int(psql(
         f"SELECT count(*) FROM facts WHERE project_key='general' AND provenance && "
         f"(SELECT coalesce(array_agg(id), ARRAY[]::bigint[]) FROM turns WHERE project_key={q(key)});"))
@@ -92,7 +93,7 @@ def main():
           f"auto_memory={n_mem} facts={n_facts} "
           f"index_dir={'あり' if index_dir.is_dir() else 'なし'} "
           f"未配布の写し={'あり' if withheld_dir.is_dir() else 'なし'}")
-    if n_turns + n_mem + n_facts + len(raw_ids) == 0 and not index_dir.is_dir() \
+    if n_turns + n_mem + n_facts + len(raw_ids) + n_retry == 0 and not index_dir.is_dir() \
             and not withheld_dir.is_dir():
         print("対象がありません")
         return
@@ -105,7 +106,7 @@ def main():
             print("中止しました")
             return
 
-    if n_turns + n_mem + n_facts + len(raw_ids) > 0:
+    if n_turns + n_mem + n_facts + len(raw_ids) + n_retry > 0:
         raw_list = ",".join(map(str, raw_ids)) or "0"
         # 1トランザクションで削除。他プロジェクトの事実が該当factsをreplacesで
         # 参照している場合はFK違反にならないよう系譜を切ってから消す
@@ -119,6 +120,7 @@ DELETE FROM turns WHERE project_key={q(key)};
 DELETE FROM auto_memory_snapshots WHERE project_key={q(key)};
 DELETE FROM raw_payloads WHERE id IN ({raw_list});
 DELETE FROM backfill_progress WHERE project_key={q(key)};
+DELETE FROM batch_retry WHERE project_key={q(key)};
 COMMIT;
 """)
 

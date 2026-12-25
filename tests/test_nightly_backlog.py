@@ -43,26 +43,27 @@ class TestOlderCandidate(unittest.TestCase):
         ds = [{"action": "insert", "replaces": 10}, {"action": "insert", "replaces": 11},
               {"action": "insert", "replaces": None}]
         result, inserted, _ = self.run_organize(
-            ds, [{10}, {11}, set()], lambda prov, fid: fid == 10)
+            ds, [{10}, {11}, set()], lambda c, fid: fid == 10)
         self.assertEqual(result, (2, 1))
         self.assertEqual(inserted, ["c1", "c2"])
 
     def test_replaces_outside_shortlist_is_not_checked(self):
         # 照合対象に無いidはinsert_factが無効にする。日付の照会もしない
         result, inserted, chk = self.run_organize(
-            [{"action": "insert", "replaces": 99}], [{10}], lambda prov, fid: True)
+            [{"action": "insert", "replaces": 99}], [{10}], lambda c, fid: True)
         self.assertEqual((result, inserted), ((1, 0), ["c0"]))
         chk.assert_not_called()
 
-    def test_no_provenance_is_treated_as_current(self):
+    def test_undated_candidate_is_treated_as_old(self):
         with mock.patch.object(self.mod, "psql") as db:
-            self.assertFalse(self.mod.is_older_than_fact([], 10))
+            for c in ({"undated": True, "observed": 5.0}, {"undated": False, "observed": None}, {}):
+                self.assertTrue(self.mod.is_older_than_fact(c, 10))
         db.assert_not_called()
 
     def test_result_of_date_query(self):
         for out, want in (("1", True), ("0", False), ("", False)):
             with mock.patch.object(self.mod, "psql", return_value=out):
-                self.assertEqual(self.mod.is_older_than_fact([3, 4], 10), want)
+                self.assertEqual(self.mod.is_older_than_fact({"observed": 5.0}, 10), want)
 
 
 class TestIndexInput(unittest.TestCase):
@@ -184,15 +185,18 @@ class TestWindow(unittest.TestCase):
             sqls.append(sql)
             if "watermark_turn_id" in sql:
                 return "100|5"
+            if "FROM batch_retry" in sql:
+                return ""
             raise RuntimeError("stop")
 
         with mock.patch.object(mod, "acquire_lock", return_value=object()), \
                 mock.patch.object(mod, "pull_repo"), \
+                mock.patch.object(mod, "require_schema"), \
                 mock.patch.object(mod, "psql", side_effect=psql), \
                 mock.patch.object(mod, "fail"):
             mod.main()
         self.assertIn("NOT LIKE 'skill-scout%'", sqls[0])
-        self.assertIn(f"WHERE id > 100 ORDER BY id LIMIT {mod.MAX_TURNS_PER_RUN}", sqls[1])
+        self.assertTrue(any(f"WHERE id > 100 ORDER BY id LIMIT {mod.MAX_TURNS_PER_RUN}" in s for s in sqls))
 
     def test_push_must_be_exactly_true(self):
         for value, want in ((True, True), (False, False), ("false", False)):

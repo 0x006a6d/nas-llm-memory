@@ -22,7 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nightly import (acquire_lock, ask_claude, edges_ok, extract_json, log,
-                     pgroonga_ok, psql, psql_json, publish, pull_repo, q)
+                     observed_sql, pgroonga_ok, psql, psql_json, publish, pull_repo, q,
+                     require_schema)
 
 PAIRS_MAX = 40  # 1 keyあたり1回の実行で判定する類似ペアの上限(予算制)
 
@@ -100,11 +101,13 @@ def merge_pair(key: str, p: dict, content: str, run_label: str) -> int:
         )
     return int(psql(
         f"WITH m AS ("
-        f"INSERT INTO facts (project_key, content, status, provenance, confidence, replaces, created_by) "
+        f"INSERT INTO facts (project_key, content, status, provenance, confidence, replaces, "
+        f"created_by, observed_at) "
         f"SELECT {q(key)}, {q(content)}, {q(status)}, "
         f"(SELECT coalesce(array_agg(DISTINCT x), ARRAY[]::bigint[]) FROM ("
         f"  SELECT unnest(provenance) AS x FROM facts WHERE id IN ({p['a_id']}, {p['b_id']})) u), "
-        f"{conf_sql}, {new_id}, {q(run_label)} "
+        f"{conf_sql}, {new_id}, {q(run_label)}, "
+        f"(SELECT max({observed_sql('f')}) FROM facts f WHERE f.id IN ({old_id}, {new_id})) "
         f"RETURNING id)"
         f"{edge_cte} "
         f"UPDATE facts SET retired_by = (SELECT id FROM m) WHERE id = {old_id} "
@@ -166,6 +169,8 @@ def main():
     if lock is None:
         print("FAILED: nightly/backfillが実行中です。終了後に再実行してください", file=sys.stderr)
         sys.exit(1)
+
+    require_schema()
 
     run_label = f"compact-{time.strftime('%Y%m%d')}"
     keys = [args.key] if args.key else [r["k"] for r in psql_json(

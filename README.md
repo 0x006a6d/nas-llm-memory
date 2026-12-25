@@ -91,7 +91,10 @@ for f in ingest/schema/001_init.sql ingest/schema/003_p2.sql \
          ingest/schema/008_reader.sql ingest/schema/009_edges.sql \
          ingest/schema/010_messages.sql ingest/schema/011_retired.sql \
          ingest/schema/012_ringi.sql ingest/schema/013_ringi_fixup.sql \
-         ingest/schema/014_miketsu.sql ingest/schema/015_kanribo.sql; do
+         ingest/schema/014_miketsu.sql ingest/schema/015_kanribo.sql \
+         ingest/schema/016_flags.sql ingest/schema/017_genpon.sql \
+         ingest/schema/018_shakuran.sql ingest/schema/019_kessai_gate.sql \
+         ingest/schema/020_observed_retry.sql; do
   docker compose exec -T db psql -U claude -d claude_memory -v ON_ERROR_STOP=1 -f - < "$f"
 done
 ```
@@ -159,7 +162,7 @@ agy の会話も同じ経路に載る。agy は会話ごとに `~/.gemini/antigr
 
 1. 各端末で `terminal/setup/backfill-claude.sh` を実行 (過去トランスクリプトと auto memory をスプールへ。送信は sender 任せ、再実行無害)
 2. 送信が済んだら NAS で `nightly.py --init-watermark` を一度実行 (過去分を定常バッチの対象外にする)
-3. 過去分の蒸留は `nightly.py --backfill-distill 2` を夜間に回す (プロジェクト×月チャンク、アクティブ優先、既存事実と矛盾する過去の事実は常に負ける)。`nas/batch/crontab.txt` のコメント行を有効化し、全プロジェクト完了で外す
+3. 過去分の蒸留は `nightly.py --backfill-distill 2` を夜間に回す (プロジェクト×月チャンク、アクティブ優先、既存事実と矛盾する過去の事実は常に負ける)。`nas/batch/crontab.txt` の `nightly_chain.sh` が毎晩流し、全プロジェクトが完了したら何もしない
 4. **後から端末を追加した場合**: 新端末で backfill-claude.sh → sender 送信後、NAS で `nightly.py --extend-watermark` を実行する (watermark-init を現時点まで進め、投入分を distill 経路へ回す。device 別内訳を表示して確認、backfill 完了済みプロジェクトの turns が混ざる場合は安全側に中止する)
 
 ## 前提

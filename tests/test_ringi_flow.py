@@ -14,7 +14,7 @@ from test_nightly_config import load_nightly
 
 
 def cand(content, scope="project", status="verified"):
-    return {"content": content, "status": status, "provenance": [1],
+    return {"content": content, "status": status, "provenance": [1], "observed": 1.0,
             "confidence": 0.9, "scope": scope}
 
 
@@ -294,9 +294,21 @@ class MiketsuHarness(Harness):
 
 def entry(content="候補X", replaces=41):
     return {"index": 0, "content": content, "status": "verified", "scope": "project",
-            "provenance": [1], "confidence": 0.9,
+            "provenance": [1], "observed": 1.0, "confidence": 0.9,
             "shinsa": {"action": "insert", "replaces": replaces, "escalate": False,
                        "memo": "置換の疑い", "extends": []}}
+
+
+class TestOlderIsNotRegistered(unittest.TestCase):
+    def test_older_conversation_does_not_replace(self):
+        h = Harness(shortlist=[{"id": 10, "status": "verified", "content": "既存"}])
+        d = {"action": "insert", "replaces": 10}
+        with h.ctx(), mock.patch.object(h.mod, "is_older_than_fact", return_value=True):
+            _, ins, drp = h.mod._execute_fact_doc(
+                "proj", 1, [0], [cand("古い")], [cand("古い")], [d], [{10}], {}, [],
+                "kessai_ok", {"shinsa": "ms", "kessai": "mo"})
+        self.assertEqual((ins, drp), (0, 1))
+        self.assertFalse(any(s.startswith("WITH m AS") for s in h.sqls))
 
 
 class TestMiketsuCarryOver(unittest.TestCase):
