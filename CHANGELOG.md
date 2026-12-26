@@ -5,6 +5,16 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.13.0] - 2026-12-26
+
+### claude-config: 裏の待ちが、止まった作業に気づくようにする
+
+hooks/wait_watch.py を足した (O-328)。裏の作業が終わるのを待つ共通のスクリプトで、完了のほか、進みが 5 分変わらない、処理が落ちた、確認できない状態が 5 分続いた、30 分たった、でも終わって Claude に知らせる。
+
+hooks/wait_gate.py（PreToolUse）は、裏で動かす Bash のうち、sleep を挟む while / until の繰り返しと tail -f などで待つものを実行前に止め、このスクリプトを使うよう促す。コマンドの文面で判定するので、変わった書き方の待ちは見逃す。
+
+skill の robust-download と kindle-capture-ocr の待ち方を、このスクリプトに合わせた。robust-download の取得には、データが来なくなったら切ってつなぎ直す指定を足した。
+
 ## [v0.12.0] - 2026-12-26
 
 適用の順: schema/021_rules.sql を流してから nas/batch を配置する (O-322)。
