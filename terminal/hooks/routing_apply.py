@@ -10,8 +10,8 @@ claude-config直下の routing.json は「どの端末にどのプロジェク�
 (~/.claude-spool/codex-projects.json)を宣言の内容に一致させる(冪等)。
 エントリが無い端末は何もしない(従来のregister運用のまま=現状維持)。
 
-登録解除されたプロジェクトは、agents_syncが生成したAGENTS.override.mdを撤去する
-(署名の無いファイルには触れない)。生成はここでは行わず、直後に動くsenderの
+登録解除されたプロジェクトは、agents_syncが AGENTS.md に書いた管理セクションを取り除く
+(手書き本文には触れない)。書き込みはここでは行わず、直後に動くsenderの
 agents_sync同期に任せる。
 
 usage: routing_apply.py <config_dir> [--quiet]
@@ -19,6 +19,7 @@ usage: routing_apply.py <config_dir> [--quiet]
 import json
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -57,27 +58,18 @@ def desired_projects(routing: dict, device: str):
     return sorted(set(out))
 
 
-def remove_override(project_dir: str, quiet: bool) -> bool:
-    """登録解除されたプロジェクトから生成物を撤去する(署名確認付き)。
+def remove_distribution(project_dir: str, quiet: bool) -> bool:
+    """登録解除されたプロジェクトから、配った記憶を取り除く。
 
-    署名判定は agents_sync._sync_project の撤去分岐と同一基準に揃える。
-    撤去に失敗したらFalse: 呼び出し側はレジストリを更新せず次回に再試行する
-    (更新してしまうと古いindexを注入する生成物が残ったまま二度と回収されない)。
+    失敗したらFalse: 呼び出し側はこのプロジェクトを登録に残し、次回に再試行する
+    (外してしまうと古い記憶が残ったまま二度と回収されない)。
     """
-    target = Path(project_dir) / "AGENTS.override.md"
     try:
-        if not target.exists():
-            return True
-        cur = target.read_text(encoding="utf-8")
-        if cur.startswith(agents_sync.GEN_NOTE) or agents_sync.BEGIN in cur:
-            target.unlink()
-            if not quiet:
-                print(f"routing_apply: 撤去 {target}")
-        elif not quiet:
-            print(f"routing_apply: WARN {target} は生成物の署名が無いため残置", file=sys.stderr)
+        if agents_sync.clear_project(project_dir) and not quiet:
+            print(f"routing_apply: 撤去 {project_dir}")
         return True
-    except OSError as e:
-        print(f"routing_apply: WARN {target}: {e}(レジストリ更新を保留、次回再試行)",
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"routing_apply: WARN {project_dir}: {e}(登録に残し、次回再試行)",
               file=sys.stderr)
         return False
 
@@ -103,9 +95,12 @@ def main() -> None:
     if current == desired:
         return
 
-    removed = [remove_override(gone, quiet) for gone in sorted(set(current) - set(desired))]
-    if not all(removed):
-        return  # 撤去に失敗した項目がある: レジストリを触らず次回のセッションで再試行
+    # 撤去に失敗した分だけ登録に残し、次回のセッションで再試行する
+    failed = [gone for gone in sorted(set(current) - set(desired))
+              if not remove_distribution(gone, quiet)]
+    desired = sorted({*desired, *failed})
+    if current == desired:
+        return
 
     reg = agents_sync.REGISTRY
     reg.parent.mkdir(parents=True, exist_ok=True)

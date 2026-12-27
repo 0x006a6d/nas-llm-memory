@@ -835,7 +835,8 @@ def codex_agents_state():
     """Codex への index 配布物の生成状態(例規タブ表示用)。
 
     agents_sync.py が sender 実行時に生成する ~/.codex/AGENTS.md の管理セクションと、
-    登録プロジェクト(~/.claude-spool/codex-projects.json)の AGENTS.override.md を確認する。
+    登録プロジェクト(~/.claude-spool/codex-projects.json)の AGENTS.md の管理セクションを確認する。
+    override は旧方式の生成物。残っているとCodexがそちらを優先して読む。
     """
     marker = "<!-- nas-memory:begin"
 

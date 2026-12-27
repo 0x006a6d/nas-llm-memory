@@ -1055,7 +1055,7 @@ def main():
     except Exception:
         pass
     # indexの配布(Codex追補§3): general→~/.codex/AGENTS.md、
-    # 登録済みプロジェクト→<project>/AGENTS.override.md
+    # 登録済みプロジェクト→<project>/AGENTS.md
     try:
         if agents_sync is not None:
             agents_sync.update_global_agents(CONFIG_DIR)

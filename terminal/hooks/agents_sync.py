@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AGENTS.md / AGENTS.override.md への index 配布(Codex追補設計書§3)
+"""AGENTS.md への index 配布(Codex追補設計書§3)
 
 Codexには@import構文が無いため、マーカーで区切った管理セクションを直接書き換える。
 管理セクション外の手書き本文には触れない。
@@ -10,12 +10,11 @@ Codexには@import構文が無いため、マーカーで区切った管理セ�
   切り捨てるため(1.5.25で実測)、`## `見出しの境目で分ける
 - Hermes Agent: ~/.hermes/SOUL.md の管理セクションに memory/general/index.md を展開する。
   作業フォルダに関係なく毎回読まれるのはこのファイルだけ。長いと途中が省かれるので警告する
-- プロジェクト(§3.2): 登録済みプロジェクトに AGENTS.override.md を生成する。
-  内容は「手書きAGENTS.md全文 + 管理セクション(memory/<key>/index.md)」。
-  codex 0.144.1 は <project>/.codex/AGENTS.md を読まず、AGENTS.override.md が
-  同ディレクトリの AGENTS.md を隠して単独で読まれる(実機検証済み)ため、
-  手書き全文の連結が必須。生成物は .git/info/exclude で追跡から外す。
-  Claude Code側はプロジェクトCLAUDE.mdの `@AGENTS.override.md` で同じものを読む。
+- プロジェクト(§3.2): 登録済みプロジェクトの AGENTS.md の管理セクションに
+  memory/<key>/index.md を展開する。Codex と Claude Code(2.1.281以降。CLAUDE.md が
+  無いとき)が同じファイルを直接読む。記憶がコミットに混ざらないよう .git/info/exclude で
+  追跡から外し、gitの管理下にある AGENTS.md には書かない。
+  旧方式の生成物 AGENTS.override.md は、Codexが優先して読むので消す。
 
 プロジェクトの登録(セットアップ手順):
     python3 agents_sync.py register <project-dir>
@@ -32,14 +31,20 @@ import exclude
 
 BEGIN = "<!-- nas-memory:begin (auto-generated, do not edit) -->"
 END = "<!-- nas-memory:end -->"
+# 旧方式の生成物(AGENTS.override.md)の先頭の署名。撤去の判定に使う
 GEN_NOTE = "<!-- agents_sync生成(AGENTS.md + memory index)。編集はAGENTS.mdへ。このファイルはcommitしない -->"
 REGISTRY = Path.home() / ".claude-spool" / "codex-projects.json"
 # Codexのproject_doc_max_bytes既定(32KiB)。結合後の合計で打ち切られる(追補§3.3)
-OVERRIDE_MAX_BYTES = 32 * 1024
+PROJECT_MAX_BYTES = 32 * 1024
 # agyが1ファイルを切り捨てる大きさ(1.5.25で実測: 25,000B強のファイルは末尾が届かない)
 AGY_MAX_BYTES = 24_000
 # Hermesが1ファイルを省かずに読む文字数の下限(v1.0.8のCONTEXT_FILE_MAX_CHARS)
 HERMES_MAX_CHARS = 20_000
+
+
+def _section(text: str) -> str:
+    """管理セクションを作る。本文の中の印は、区切りと取り違えないよう崩す。"""
+    return f"{BEGIN}\n{text.strip().replace('<!-- nas-memory:', '<!-- nas-memory ')}\n{END}"
 
 
 def update_global_agents(config_dir) -> bool:
@@ -55,7 +60,7 @@ def update_global_agents(config_dir) -> bool:
     index = Path(config_dir) / "memory" / "general" / "index.md"
     if not index.exists():
         return False
-    section = f"{BEGIN}\n{index.read_text(encoding='utf-8').strip()}\n{END}"
+    section = _section(index.read_text(encoding="utf-8"))
 
     return _write_section(codex_dir / "AGENTS.md", section)
 
@@ -87,13 +92,17 @@ def _write_section(target: Path, section: str):
 def _replace(target: Path, text: str):
     """targetを一時ファイル経由で置き換える。権限は緩めず、書いている途中もほかの利用者に見せない。"""
     tmp = target.with_name(target.name + ".tmp")
-    if target.exists():
+    try:
+        tmp.unlink(missing_ok=True)     # 残っていた一時ファイルやリンクの先へ書かない
+        if target.exists():
+            tmp.touch(mode=0o600)
+        tmp.write_text(text, encoding="utf-8")
+        if target.exists():
+            tmp.chmod(target.stat().st_mode & 0o777)
+        tmp.rename(target)
+    except BaseException:
         tmp.unlink(missing_ok=True)
-        tmp.touch(mode=0o600)
-    tmp.write_text(text, encoding="utf-8")
-    if target.exists():
-        tmp.chmod(target.stat().st_mode & 0o777)
-    tmp.rename(target)
+        raise
 
 
 def _remove_section(target: Path) -> bool:
@@ -165,7 +174,7 @@ def update_global_agy(config_dir) -> bool:
             if _remove_section(target):
                 changed = True
             continue
-        if _write_section(target, f"{BEGIN}\n{part.strip()}\n{END}"):
+        if _write_section(target, _section(part)):
             changed = True
         n = len(target.read_bytes())
         if n > AGY_MAX_BYTES:
@@ -185,7 +194,7 @@ def update_global_hermes(config_dir) -> bool:
     index = Path(config_dir) / "memory" / "general" / "index.md"
     if not target.is_file() or not index.exists():
         return False
-    changed = _write_section(target, f"{BEGIN}\n{index.read_text(encoding='utf-8').strip()}\n{END}")
+    changed = _write_section(target, _section(index.read_text(encoding="utf-8")))
     n = len(target.read_text(encoding="utf-8"))
     if n > HERMES_MAX_CHARS:
         print(f"agents_sync: WARN {target} が{HERMES_MAX_CHARS}文字を超過({n}文字)。"
@@ -194,16 +203,6 @@ def update_global_hermes(config_dir) -> bool:
 
 
 # ---------------------------------------------------------------- プロジェクト(§3.2)
-
-def _git_remote(cwd):
-    try:
-        r = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "origin"],
-                           capture_output=True, text=True, timeout=5)
-        out = r.stdout.strip()
-        return out if r.returncode == 0 and out else None
-    except Exception:
-        return None
-
 
 def _project_dir_name(project_key: str) -> str:
     """project_key → memory/配下のディレクトリ名。nightly.pyと同じ規約(変更時は揃えること)"""
@@ -236,74 +235,222 @@ def _load_registry(strict: bool = False) -> list:
         return []
 
 
+def _git(project_dir: Path, *args):
+    # GIT_DIR等を引き継ぐと、gitのフックから呼ばれたときに別のリポジトリを調べてしまう
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")}
+    return subprocess.run(["git", "-C", str(project_dir), *args], env=env,
+                          capture_output=True, text=True, timeout=5)
+
+
+def _git_ok(project_dir: Path, *args, codes=(0,)):
+    """gitを実行する。codes以外で終わったらRuntimeError(状態が分からないまま書かないため)。"""
+    r = _git(project_dir, *args)
+    if r.returncode not in codes:
+        raise RuntimeError(f"gitの状態を読めない(git {args[0]}: {r.stderr.strip()[:200]})")
+    return r
+
+
+def _in_git(project_dir: Path) -> bool:
+    if _git(project_dir, "rev-parse", "--is-inside-work-tree").returncode == 0:
+        return True
+    if any((p / ".git").exists() for p in (project_dir, *project_dir.resolve().parents)):
+        raise RuntimeError("gitの状態を読めない")
+    return False
+
+
+def _origin(project_dir: Path):
+    """originのURL。設定が無ければNone。読めないときは例外(別のプロジェクトと取り違えないため)。"""
+    if not _in_git(project_dir) \
+            or _git_ok(project_dir, "config", "--get", "remote.origin.url", codes=(0, 1)).returncode:
+        return None
+    return _git_ok(project_dir, "remote", "get-url", "origin").stdout.strip() or None
+
+
 def _ensure_excluded(project_dir: Path) -> None:
-    """AGENTS.override.md を .git/info/exclude に追記(gitリポでなければ何もしない)"""
-    r = subprocess.run(["git", "-C", str(project_dir), "rev-parse", "--git-path", "info/exclude"],
-                       capture_output=True, text=True, timeout=5)
-    if r.returncode != 0:
-        return
-    p = Path(r.stdout.strip())
+    """AGENTS.md と書き込み途中の一時ファイルを .git/info/exclude に足す。
+
+    登録を外しても行は消さない。このファイルは全worktreeで共有されるので、
+    消すと、別のworktreeにある記憶入りの AGENTS.md がgitの対象に戻る。
+    """
+    p = Path(_git_ok(project_dir, "rev-parse", "--git-path", "info/exclude").stdout.rstrip("\n"))
     if not p.is_absolute():
         p = project_dir / p
+    # 登録したのがリポジトリの途中のフォルダでも当たるよう、リポジトリの直下からのパスで書く
+    prefix = _git_ok(project_dir, "rev-parse", "--show-prefix").stdout.rstrip("\n")
+    prefix = re.sub(r"([\\*?\[])", r"\\\1", prefix)
     current = p.read_text(encoding="utf-8") if p.exists() else ""
-    if any(ln.strip() in ("/AGENTS.override.md", "AGENTS.override.md")
-           for ln in current.splitlines()):
+    have = {ln.strip() for ln in current.splitlines()}
+    add = [ln for ln in (f"/{prefix}AGENTS.md", f"/{prefix}AGENTS.md.tmp") if ln not in have]
+    if not add:
         return
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a", encoding="utf-8") as f:
         # 既存最終行に改行が無い場合に行が融合しないよう補完する
         if current and not current.endswith("\n"):
             f.write("\n")
-        f.write("/AGENTS.override.md\n")
+        f.write("\n".join(add) + "\n")
 
 
-def _sync_project(config_dir, project_dir: str) -> bool:
-    """1プロジェクトの AGENTS.override.md を再生成する。書き換えたらTrue。
+def _has_section(path: Path) -> bool:
+    return path.exists() and BEGIN in path.read_text(encoding="utf-8")
 
-    indexが未生成でも手書きAGENTS.mdがあれば手書きのみで生成する:
-    CLAUDE.mdは `@AGENTS.override.md` だけを参照する構成(追補§3.2)のため、
-    登録済みプロジェクトでは生成物が常に存在しないと手書き指示ごと消える。
+
+def _worktree_copies(project_dir: Path) -> list:
+    """同じリポジトリの全worktreeで、project_dir に当たるフォルダ。
+
+    除外の設定は全worktreeで共有されるので、手書きの有無は全部を見る。
+    """
+    prefix = _git_ok(project_dir, "rev-parse", "--show-prefix").stdout.rstrip("\n")
+    out = _git_ok(project_dir, "worktree", "list", "--porcelain", "-z").stdout
+    dirs = [Path(ln[len("worktree "):]) / prefix
+            for ln in out.split("\0") if ln.startswith("worktree ")]
+    return [project_dir] + [d for d in dirs if d.is_dir() and d.resolve() != project_dir.resolve()]
+
+
+def _ignored(project_dir: Path, name: str = "AGENTS.md") -> bool:
+    return _git_ok(project_dir, "check-ignore", "-q", name, codes=(0, 1)).returncode == 0
+
+
+def _tracked(project_dir: Path) -> bool:
+    return bool(_git_ok(project_dir, "ls-files", "--", ":(icase)AGENTS.md").stdout.strip())
+
+
+def _blocked_reason(project_dir: Path, writing: bool = True):
+    """AGENTS.md を書き換えてはいけない理由。書き換えてよければNone。
+
+    writing=False(記憶を取り除くだけ)なら、除外の設定を変えないので手書きの有無は見ない。
+
+    記憶がコミットに混ざるとリポジトリの外へ漏れるため、gitの管理外と
+    確かめられたときだけ書く。gitの状態を読めないときは例外。
+    """
+    target = project_dir / "AGENTS.md"
+    if target.is_symlink():
+        return "AGENTS.md がリンク"
+    if not _in_git(project_dir):
+        return None
+    if _tracked(project_dir):
+        return ("記憶の入った AGENTS.md がgitに追加されている(コミットすると記憶が漏れる。"
+                "git rm --cached で外す)" if _has_section(target) else "AGENTS.md がgitの管理下にある")
+    for d in _worktree_copies(project_dir) if writing else ():
+        f = d / "AGENTS.md"
+        if f.exists() and not _has_section(f) and not _tracked(d) and not _ignored(d):
+            # これからコミットする手書きかもしれない。黙って除外すると、git statusから消え、
+            # ブランチの切り替えで警告なしに上書きされる
+            return f"手書きの {f} がgitに未登録(コミットしないなら .gitignore に入れる)"
+    return None
+
+
+def _imports(path: Path) -> set:
+    """Claude Code用のファイルが @ で直接取り込むファイル。コードの中の例は数えない。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:         # 無い、フォルダ、長すぎる名前など
+        return set()
+    # 配った記憶の本文に出てくる名前は、取り込みではない
+    text = re.sub(f"(?s){re.escape(BEGIN)}.*?{re.escape(END)}", "", text)
+    text = re.sub(r"(?ms)^\s*(`{3,}|~{3,})[^`\n]*\n.*?^\s*\1", "", text)
+    text = re.sub(r"(`+)[^`\n]+\1", "", text)
+    # パスの空白は `\ ` と書かれる
+    return {Path(os.path.realpath(path.parent / os.path.expanduser(m.replace("\\ ", " "))))
+            for m in re.findall(r"(?<!\S)@((?:\\ |\S)+)", text)}
+
+
+def _reaches(path: Path, goal: Path, depth: int = 5) -> bool:
+    """path から @ の取り込みをたどって goal に届くか(Claude Codeがたどる深さまで)。"""
+    found = _imports(path)
+    return goal.resolve() in (found | {Path(os.path.realpath(path))}) or (
+        depth > 1 and any(_reaches(p, goal, depth - 1) for p in found))
+
+
+def _claude_files(project_dir: Path) -> list:
+    """プロジェクトで読まれるCLAUDE.mdの類。上位のフォルダの分も含む(ユーザー全体の分は除く)。"""
+    user = Path.home() / ".claude" / "CLAUDE.md"
+    return [p for d in (project_dir, *project_dir.parents)
+            for p in (d / "CLAUDE.md", d / ".claude" / "CLAUDE.md", d / "CLAUDE.local.md")
+            if p != user and p.is_file()]
+
+
+def _import_line(path: Path, project_dir: Path) -> str:
+    """path に書くと project_dir/AGENTS.md を指す取り込みの行。"""
+    return "@" + Path(os.path.relpath(project_dir / "AGENTS.md", path.parent)).as_posix().replace(" ", "\\ ")
+
+
+def _remove_legacy(project_dir: Path) -> bool:
+    """旧方式の生成物 AGENTS.override.md を消す(署名の無いファイルには触れない)。
+
+    残すとCodexがAGENTS.mdより優先して読み、古い記憶が届き続ける。
+    """
+    legacy = project_dir / "AGENTS.override.md"
+    if not legacy.exists():
+        return False
+    cur = legacy.read_text(encoding="utf-8")
+    if cur.startswith(GEN_NOTE):
+        legacy.unlink()
+        return True
+    print(f"agents_sync: WARN {legacy} は生成物の署名が無いため残置。"
+          "CodexはAGENTS.mdよりこちらを優先して読む", file=sys.stderr)
+    return False
+
+
+def clear_project(project_dir) -> bool:
+    """プロジェクトに配った記憶を取り除く(手書き本文は保持)。書き換えたらTrue。
+
+    取り除けない記憶が残るときはRuntimeError(「変更なし」と区別するため)。
     """
     d = Path(project_dir)
     if not d.is_dir():
         return False
-    target = d / "AGENTS.override.md"
-    key = exclude.normalize_project_key(_git_remote(d), str(d))
+    changed = _remove_legacy(d)
+    target = d / "AGENTS.md"
+    if _has_section(target):
+        reason = _blocked_reason(d, writing=False)
+        if not reason:
+            changed = _remove_section(target) or changed
+            if _has_section(target):
+                reason = "管理セクションの終わりの印が無い"
+        if reason:
+            raise RuntimeError(f"{reason}ため、AGENTS.md の記憶を取り除けない")
+    return changed
+
+
+def _sync_project(config_dir, project_dir: str) -> bool:
+    """1プロジェクトの AGENTS.md の管理セクションを更新する。書き換えたらTrue。"""
+    d = Path(project_dir)
+    if not d.is_dir():
+        return False
+    for p in _claude_files(d):
+        if _reaches(p, d / "AGENTS.override.md"):
+            # 先にAGENTS.override.mdを消すと、Claude Codeに手書きも記憶も届かなくなる
+            print(f"agents_sync: WARN {p} が AGENTS.override.md を取り込んでいるため更新を中止。"
+                  "手書きをAGENTS.mdへ移してこのファイルを消すか、"
+                  f"取り込み先を {_import_line(p, d)} に変える", file=sys.stderr)
+            return False
+    key = exclude.normalize_project_key(_origin(d), str(d))
     index = Path(config_dir) / "memory" / _project_dir_name(key) / "index.md"
-    hw_path = d / "AGENTS.md"
-    handwritten = hw_path.read_text(encoding="utf-8") if hw_path.exists() else ""
-
-    if not handwritten.strip() and not index.exists():
-        # 中身になるものが何も無い: 自分の生成物(署名あり)だけ撤去する
-        if target.exists():
-            cur = target.read_text(encoding="utf-8")
-            if cur.startswith(GEN_NOTE) or BEGIN in cur:
-                target.unlink()
-                return True
-        return False
-
-    section = (f"{BEGIN}\n{index.read_text(encoding='utf-8').strip()}\n{END}"
-               if index.exists() else "")
-    new = GEN_NOTE + "\n\n" \
-        + (handwritten.rstrip() + ("\n\n" if section else "\n") if handwritten.strip() else "") \
-        + (section + "\n" if section else "")
-    # 連結漏れ検出(追補§6): overrideは手書きAGENTS.mdを完全に隠すため、
-    # 手書き本文が結果に含まれないなら書き込まない(=手書き指示の消失を防ぐ)
-    if handwritten.strip() and handwritten.rstrip() not in new:
-        print(f"agents_sync: WARN {d}: 手書きAGENTS.mdの連結に失敗、書き込み中止", file=sys.stderr)
-        return False
-    if len(new.encode("utf-8")) > OVERRIDE_MAX_BYTES:
-        print(f"agents_sync: WARN {d}: AGENTS.override.md が{OVERRIDE_MAX_BYTES}Bを超過"
-              f"({len(new.encode('utf-8'))}B)。Codex側で切り詰められる可能性", file=sys.stderr)
-
-    current = target.read_text(encoding="utf-8") if target.exists() else ""
-    if new == current:
-        return False
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(new, encoding="utf-8")
-    tmp.rename(target)
-    _ensure_excluded(d)
-    return True
+    if not index.exists():
+        return clear_project(d)
+    reason = _blocked_reason(d)
+    if not reason and _in_git(d):
+        _ensure_excluded(d)
+        # .gitignoreの打ち消し(!AGENTS.md)は info/exclude より強いので、効いたかを確かめる
+        if not _ignored(d) or not _ignored(d, "AGENTS.md.tmp"):
+            reason = "AGENTS.md と書き込み用の AGENTS.md.tmp をgitの対象から外せない"
+    if reason:
+        print(f"agents_sync: WARN {d}: {reason}ため、記憶を書き込まない", file=sys.stderr)
+        if _has_section(d / "AGENTS.md") and not _blocked_reason(d, writing=False) and not _ignored(d):
+            # 前に配った記憶がコミットの対象に戻っているので、取り除く
+            return clear_project(d)
+        return _remove_legacy(d)
+    target = d / "AGENTS.md"
+    if _has_section(target) and END not in target.read_text(encoding="utf-8").rpartition(BEGIN)[2]:
+        raise RuntimeError(f"{target} の管理セクションの終わりの印が無い。手で直すまで書き込まない")
+    changed = _write_section(target, _section(index.read_text(encoding="utf-8")))
+    n = len(target.read_bytes())
+    if n > PROJECT_MAX_BYTES:
+        print(f"agents_sync: WARN {target} が{PROJECT_MAX_BYTES}Bを超過({n}B)。"
+              "Codex側で切り詰められる可能性", file=sys.stderr)
+    return _remove_legacy(d) or changed
 
 
 def update_project_agents(config_dir) -> int:
@@ -339,18 +486,19 @@ def register(config_dir, project_dir: str) -> None:
         print(f"登録: {d}")
     else:
         print(f"登録済み: {d}")
-    _ensure_excluded(d)  # 生成前でも先回りで追跡除外しておく
-    changed = _sync_project(config_dir, str(d))
-    target = d / "AGENTS.override.md"
-    if target.exists():
-        state = "生成しました" if changed else "最新です"
-        note = "" if BEGIN in target.read_text(encoding="utf-8") else \
-            "(memory index未生成: 夜間バッチが生成した後の同期で自動追記)"
-        print(f"AGENTS.override.md を{state}{note}")
+    try:
+        changed = _sync_project(config_dir, str(d))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        sys.exit(f"agents_sync: 登録はしたが、記憶を配れない: {e}")
+    target = d / "AGENTS.md"
+    if _has_section(target):
+        print(f"AGENTS.md の記憶を{'更新しました' if changed else '確認しました(変更なし)'}")
     else:
-        print("手書きAGENTS.mdもmemory indexも無いため未生成(どちらかができた後の同期で自動作成)")
-    print("Claude Code側: プロジェクトのCLAUDE.mdに `@AGENTS.override.md` を追記し、"
-          "手書き指示はAGENTS.mdへ一本化してください(追補§3.2)")
+        print("記憶は未配布(memory index が未生成なら、夜間バッチが生成した後の同期で書き込む)")
+    for p in _claude_files(d):
+        if not _reaches(p, target):
+            print(f"注意: {p} があると、Claude Code は既定で AGENTS.md を読まない。"
+                  f"手書きをAGENTS.mdへ移してこのファイルを消すか、{_import_line(p, d)} の行を足す")
 
 
 def _usage():

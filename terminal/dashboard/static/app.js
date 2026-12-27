@@ -346,7 +346,7 @@ function attachLineNumbers(ta, gutter) {
 /* Codex への例規配布物の状態表(例規タブ)。Codex には @include 構文が
    無いため、agents_sync.py(sender 実行時)が例規をファイルに直接展開する。
    グローバル ~/.codex/AGENTS.md は上のファイル一覧に CLAUDE.md と同格で出すので、
-   ここはプロジェクト別の AGENTS.override.md の生成状態だけを扱う。 */
+   ここはプロジェクト別の AGENTS.md の管理セクションの状態だけを扱う。 */
 function codexAgentsHtml() {
   const C = S.codex_agents;
   if (!C) return "";
@@ -355,14 +355,14 @@ function codexAgentsHtml() {
     return `<span class="mono">${kb(st.bytes)}</span> <span class="mono faint">更新 ${esc(st.mtime)}</span>`;
   };
   return `
-    <h2 class="section">Codex 側配布(プロジェクト別 AGENTS.override.md)</h2>
-    <div class="note info"><span class="tag">仕組み</span><span>Codex には @include 構文が無いため、hooks/agents_sync.py(sender 実行時 = SessionStart+毎時)が記憶の例規(index.md)をファイルに直接展開して配布します。グローバルは ~/.codex/AGENTS.md のマーカー区切り管理セクション(上のファイル一覧で本文を確認できます)、プロジェクトは「手書き AGENTS.md 全文 + そのプロジェクトの例規」を結合した AGENTS.override.md(git 追跡外)。ここは生成状態の確認のみで、編集は手書き AGENTS.md か「現用文書」へ。プロジェクトの登録は <span class="mono">agents_sync.py register</span>(一覧: ${esc(C.registry_path)})。</span></div>
+    <h2 class="section">プロジェクト別の配布(AGENTS.md)</h2>
+    <div class="note info"><span class="tag">仕組み</span><span>Codex には @include 構文が無いため、hooks/agents_sync.py(sender 実行時 = SessionStart+毎時)が記憶の例規(index.md)をファイルに直接展開して配布します。グローバルは ~/.codex/AGENTS.md のマーカー区切り管理セクション(上のファイル一覧で本文を確認できます)、プロジェクトは AGENTS.md(git 追跡外)の同じ管理セクションで、Claude Code も CLAUDE.md が無ければこれを直接読みます。ここは状態の確認のみで、編集は AGENTS.md の管理セクションの外か「現用文書」へ。プロジェクトの登録は <span class="mono">agents_sync.py register</span>(一覧: ${esc(C.registry_path)})。</span></div>
     <div class="card"><table>
-      <tr><th>対象</th><th>手書き AGENTS.md</th><th>配布物</th></tr>
+      <tr><th>対象</th><th>AGENTS.md</th><th>記憶</th></tr>
       ${C.projects.length ? C.projects.map((p) => `<tr>
         <td class="mono">${esc(p.dir)}</td>
         <td>${p.agents ? `<span class="mono">${kb(p.agents.bytes)}</span>` : '<span class="chip warn">なし</span>'}</td>
-        <td>${p.override ? `<span class="chip ok">AGENTS.override.md</span> ${cell(p.override)}` : '<span class="chip err">未生成</span>'}</td>
+        <td>${p.agents && p.agents.managed ? `<span class="chip ok">配布済み</span> ${cell(p.agents)}` : '<span class="chip err">未配布</span>'}${p.override ? ' <span class="chip warn">旧 AGENTS.override.md が残存</span>' : ''}</td>
       </tr>`).join("") : '<tr><td colspan="3" class="faint">登録プロジェクトはありません。</td></tr>'}
     </table></div>`;
 }

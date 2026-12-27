@@ -35,7 +35,7 @@
    - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
    - `batch/config.json` の `engine`・`endpoint`・`roles.verify` で、事実の取り出しだけを OpenAI 互換のローカルのサーバーに回せる。`push` を false にすると、索引を配布せず `batch/index-unpublished/` に置く (項目の説明は `nas/batch/config.example.json`)
    - ユーザーの指示などの決まりは、印を付けた事実として `batch/rule.py` で登録する。要約に通さず、索引の先頭に文面のまま載せる。`index.md` は直接書かない (使い方は `rule.py` の冒頭)
-5. 各端末は次のセッション開始時に git pull で index を受け取る。Claude Code の CLAUDE.md から `@~/claude-config/memory/<key>/index.md` で注入する
+5. 各端末は次のセッション開始時に git pull で index を受け取る。全体の index は `~/.claude/CLAUDE.md` の @import で、プロジェクト別の index は登録したプロジェクトの `AGENTS.md` で注入する
 
 ## DB スキーマ (claude_memory)
 
@@ -132,7 +132,7 @@ OpenAI Codex CLI のセッションも同じ経路に載る (`docs` の追補設
 - agy のフック — `terminal/hooks/agy_hook_bridge.py` が、Claude Code の settings.json に書いた command フック (PreToolUse / Stop) を agy のフックとして動かす。sender が実行のたびに `~/.gemini/config/hooks.json` へ登録する (端末ごと、登録済みなら何もしない)。道具の名前と引数、会話の記録は Claude Code の形に直して渡す
 - Hermes Agent への配布 — 同じ general index を `~/.hermes/SOUL.md` の管理セクションに展開する。`SOUL.md` が無い端末では何もしない
 - Hermes Agent のフック — `terminal/hooks/hermes_hook_bridge.py` が、Claude Code の settings.json に書いた command フック (PreToolUse / UserPromptSubmit / Stop) を Hermes の shell hooks (pre_tool_call / pre_llm_call / pre_verify) として動かす。sender が `~/.hermes/config.yaml` と承認の一覧へ登録する。pre_verify はコードを書き換えた番でしか呼ばれないので、それ以外の返答では Stop のフックは動かない
-- 制約 — プロジェクト単位の注入は未実装。codex 0.144.1 は `<project>/.codex/AGENTS.md` を読まず (実機検証)、commit 対象の AGENTS.md 本体へ index を展開すると記憶がリポジトリに漏れるため
+- プロジェクト別の配布 — `agents_sync.py register <project-dir>` か `routing.json` で登録したプロジェクトでは、そのプロジェクトの index を `<project>/AGENTS.md` の管理セクションに展開する。Codex と Claude Code (2.1.281 以降) が同じファイルを直接読む。Claude Code は `CLAUDE.md` があると既定で `AGENTS.md` を読まないので、手書きの指示は `AGENTS.md` にまとめる。記憶がコミットに混ざらないよう `AGENTS.md` を `.git/info/exclude` で追跡から外し、git の管理下にある `AGENTS.md` には書かない。git 2.36 以降が必要で、状態を読めないときは何も書かない
 
 ## opencode 対応
 

@@ -5,6 +5,18 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.15.0] - 2026-12-27
+
+### 端末: プロジェクト別の記憶を AGENTS.md に直接書く
+
+登録したプロジェクトの index を、AGENTS.override.md ではなく AGENTS.md の管理セクションに展開する (O-351)。Codex と Claude Code (2.1.281 以降) が同じファイルを直接読むので、CLAUDE.md に取り込みの行を書く必要が無くなる。CLAUDE.md があると Claude Code は既定で AGENTS.md を読まないため、手書きの指示は AGENTS.md にまとめる。
+
+git の管理下にある AGENTS.md には書かない。git の状態を読めないとき、git に未登録の手書きがあるとき、除外の設定が打ち消されているときも書かない。
+
+旧方式の AGENTS.override.md は、次の同期で消す。CLAUDE.md がこれを取り込んでいる間は更新を止め、警告を出す。
+
+routing_apply.py は、記憶を取り除けなかったプロジェクトだけを登録に残し、ほかの変更は反映する。
+
 ## [v0.14.0] - 2026-12-26
 
 ### skills: agent-desktop を足す
