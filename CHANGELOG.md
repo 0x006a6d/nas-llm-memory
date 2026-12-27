@@ -5,6 +5,18 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.16.0] - 2026-12-27
+
+### 端末: 1時間おきの sender の実行でも設定リポジトリを取り込む
+
+cron と launchd から動く sender が、送信の前に claude-config を git pull する (O-353)。これまで pull は Claude Code のセッション開始時にしか動かず、Codex など他のツールだけを使う端末では index が古いままになっていた。pull の後には、セッション開始時と同じく hooks_apply.py と routing_apply.py も実行する。定期実行の登録は変えないので、次に claude-config を取り込んだ端末から有効になる。
+
+NAS は、夜間バッチが同じ clone にコミットするので対象から外す。origin がその端末の中のパスかどうかで見分ける。
+
+hooks_apply.py は、hooks-manifest.json を読めないとき、配布済みのフックを消さずにエラーで終わる。これまでは空の一覧として扱い、配布したフックを全部消していた。
+
+dashboard: 設定同期の警告は、続けて失敗し、かつ最後の成功から1日以上たったときに出す。成功の記録が無い端末では、これまでどおり2回続けて失敗したら出す。
+
 ## [v0.15.0] - 2026-12-27
 
 ### 端末: プロジェクト別の記憶を AGENTS.md に直接書く

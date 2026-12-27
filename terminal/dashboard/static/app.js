@@ -155,7 +155,8 @@ function warnings() {
   if (N.shelf_pending) out.push({ kind: "info", tag: "後閲待ち",
     text: `後閲待ちの決裁文書が ${N.shelf_pending} 件あります(「決裁・後閲」タブで後閲印または差し戻し)。` });
   const sy = (S.spool || {}).sync;
-  if (sy && sy.failures >= 2) out.push({ kind: "warn", tag: "設定同期",
+  // 毎時の取り込みなので、NASに届かない場所に持ち出しただけでは出さない(最後の成功から1日以上で出す)
+  if (sy && sy.failures >= 2 && (sy.days_since_success ?? 1) >= 1) out.push({ kind: "warn", tag: "設定同期",
     text: `この端末の設定同期(git pull)が ${sy.failures} 回続けて失敗しています` +
       (sy.days_since_success !== null && sy.days_since_success !== undefined
         ? `(最後に成功したのは ${sy.days_since_success} 日前)` : "(成功記録なし)") +
@@ -853,7 +854,7 @@ function sealName(actor) {
 // 文書番号の表示形式はサーバが付ける(表記規則の正は ringi.display_doc_no。
 // 令和元年度の扱いをここに重複させない)
 const docNoDisp = (r) => r.doc_no_disp || r.doc_no;
-/* 設定同期(SessionStartのgit pull)の状態。失敗を見えるようにする */
+/* 設定同期(SessionStartと毎時のgit pull)の状態。失敗を見えるようにする */
 function syncCell(sy) {
   if (!sy) return '<span class="faint">記録なし(次のセッションから記録されます)</span>';
   const last = sy.last_success_at ? String(sy.last_success_at).replace("T", " ") : "—";

@@ -9,6 +9,8 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,13 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOKS = ROOT / "terminal" / "hooks"
+
+
+sys.path.insert(0, str(HOOKS))
+try:
+    import agents_sync
+finally:
+    sys.path.remove(str(HOOKS))
 
 
 def load_sync_worker(home: Path):
@@ -134,6 +143,147 @@ class TestMainRecordsPullResult(SyncWorkerCase):
         self._run_main(git=None)
         self.assertIn("no working git", self.log())
         self.assertEqual(self.state()["consecutive_failures"], 1)
+
+
+class TestScheduledPull(SyncWorkerCase):
+    """定期実行のsenderは、実物のgitで設定リポジトリを取り込む。"""
+
+    def git(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update({"HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1"})
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "init.defaultBranch=main", *map(str, args)],
+                              check=True, capture_output=True, text=True, env=env).stdout
+
+    def setUp(self):
+        super().setUp()
+        self.bare = self.home / "origin.git"
+        self.author = self.home / "author"
+        self.clone = self.home / "claude-config"
+        self.git("init", "-q", "--bare", self.bare)
+        self.git("clone", "-q", self.bare, self.author)
+        shutil.copytree(HOOKS, self.author / "hooks",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        self.commit("old")
+        self.git("clone", "-q", self.bare, self.clone)
+        self.commit("new")
+
+    def commit(self, text):
+        index = self.author / "memory" / "general" / "index.md"
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(text + "\n", encoding="utf-8")
+        self.git("-C", self.author, "add", "-A")
+        self.git("-C", self.author, "commit", "-qm", text)
+        self.git("-C", self.author, "push", "-q", "origin", "HEAD:main")
+
+    def index(self):
+        return (self.clone / "memory/general/index.md").read_text(encoding="utf-8").strip()
+
+    def test_pulls_when_origin_is_remote(self):
+        with mock.patch.object(self.mod, "_origin_is_local", return_value=False):
+            self.assertTrue(self.mod.pull_scheduled(self.clone))
+        self.assertEqual(self.index(), "new")
+        self.assertTrue(self.state()["last_success_at"])
+
+    def test_nas_is_skipped(self):
+        self.assertFalse(self.mod.pull_scheduled(self.clone))
+        self.assertEqual(self.index(), "old")
+        self.assertFalse((self.spool / "sync_state.json").exists())
+
+    def test_origin_kind(self):
+        for url, local in (("/volume2/repos/c.git", True), ("file:///srv/c.git", True),
+                           ("../origin.git", True),
+                           ("ssh://u@nas.invalid/c.git", False), ("u@nas.invalid:c.git", False)):
+            self.git("-C", self.clone, "remote", "set-url", "origin", url)
+            self.assertEqual(self.mod._origin_is_local("git", self.clone), local, url)
+
+    def test_skips_while_session_sync_holds_the_lock(self):
+        with open(self.spool / ".sync_worker.lock", "w") as lock, \
+             mock.patch.object(self.mod, "_origin_is_local", return_value=False), \
+             mock.patch.object(self.mod, "pull") as pull:
+            self.mod.fcntl.flock(lock, self.mod.fcntl.LOCK_EX)
+            self.assertFalse(self.mod.pull_scheduled(self.clone))
+        pull.assert_not_called()
+
+    def test_session_sync_waits_for_the_scheduled_pull(self):
+        """毎時のpull中に始まったセッションの同期を飛ばさない。"""
+        with open(self.spool / ".sync_worker.lock", "w") as lock:
+            self.mod.fcntl.flock(lock, self.mod.fcntl.LOCK_EX)
+            release = lambda _sec: self.mod.fcntl.flock(lock, self.mod.fcntl.LOCK_UN)
+            with mock.patch.object(self.mod.time, "sleep", side_effect=release), \
+                 mock.patch.object(self.mod, "pull") as pull, \
+                 mock.patch.object(self.mod.subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                 mock.patch.object(sys, "argv", ["sync_worker.py", str(self.clone)]):
+                self.mod.main()
+        pull.assert_called_once()
+
+    def test_unreadable_origin_is_not_pulled_but_recorded(self):
+        with mock.patch.object(self.mod, "find_git", return_value="git"), \
+             mock.patch.object(self.mod, "pull") as pull, \
+             mock.patch.object(self.mod.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("git", 10)):
+            self.assertFalse(self.mod.pull_scheduled(self.clone))
+        pull.assert_not_called()
+        self.assertEqual(self.state()["consecutive_failures"], 1)
+
+    def test_skips_outside_a_clone_root(self):
+        with mock.patch.object(self.mod, "pull") as pull:
+            self.assertFalse(self.mod.pull_scheduled(self.clone / "hooks"))
+        pull.assert_not_called()
+
+    def test_failure_is_recorded(self):
+        self.git("-C", self.clone, "remote", "set-url", "origin", self.home / "missing.git")
+        with mock.patch.object(self.mod, "_origin_is_local", return_value=False):
+            self.mod.pull_scheduled(self.clone)
+        self.assertEqual(self.state()["consecutive_failures"], 1)
+
+    def test_sender_script_pulls_then_distributes(self):
+        """cronと同じくsender.pyを直接動かすと、取り込んだ直後のindexがCodexに届く。"""
+        url = "https://example.invalid/o/proj.git"
+        project = self.home / "proj"
+        self.git("init", "-q", project)
+        self.git("-C", project, "remote", "add", "origin", url)
+        key = agents_sync.exclude.normalize_project_key(url, str(project))
+        index = self.author / "memory" / agents_sync._project_dir_name(key) / "index.md"
+        index.parent.mkdir(parents=True)
+        index.write_text("project memory\n", encoding="utf-8")
+        (self.author / "hooks/hooks-manifest.json").write_text(json.dumps({"hooks": [
+            {"name": "n", "event": "Stop", "command": "/new-hook.sh", "targets": ["codex"]}]}),
+            encoding="utf-8")
+        (self.author / "routing.json").write_text(json.dumps(
+            {socket.gethostname(): {"projects": [str(project)]}}), encoding="utf-8")
+        self.commit("new")
+        ssh = self.home / "ssh"      # sshの代わりに、手元のbareリポジトリで受ける
+        ssh.write_text(f"#!/bin/sh\nexec git-upload-pack '{self.bare}'\n", encoding="utf-8")
+        ssh.chmod(0o755)
+        self.git("-C", self.clone, "remote", "set-url", "origin", "ssh://nas.invalid/repo.git")
+        (self.home / ".codex").mkdir()
+        (self.home / ".claude").mkdir()   # 実機ではsetup.shが作る
+        cert = self.home / "cert.pem"
+        shutil.copy(self._cert(), cert)
+        (self.spool / "config.json").write_text(json.dumps(
+            {"ingest_url": "https://127.0.0.1:9", "api_token": "x", "tls_cert": str(cert)}),
+            encoding="utf-8")
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "GIT_SSH": str(ssh),
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run([sys.executable, str(self.clone / "hooks" / "sender.py")],
+                       env=env, check=True, capture_output=True, timeout=60)
+        self.assertEqual(self.index(), "new", self.log())
+        self.assertIn("new", (self.home / ".codex/AGENTS.md").read_text(encoding="utf-8"))
+        self.assertNotIn("_apply", self.log())
+        # フックの設定と、プロジェクトの登録・配布も同じ回で済む
+        self.assertIn("/new-hook.sh",
+                      (self.home / ".codex/hooks.json").read_text(encoding="utf-8"))
+        self.assertIn("project memory", (project / "AGENTS.md").read_text(encoding="utf-8"))
+
+    def _cert(self):
+        paths = ssl.get_default_verify_paths()
+        for c in (paths.cafile, paths.openssl_cafile, "/etc/ssl/cert.pem",
+                  "/etc/ssl/certs/ca-certificates.crt"):
+            if c and os.path.isfile(c):
+                return c
+        self.skipTest("CA証明書のファイルが無い")
 
 
 class TestSessionStartScript(unittest.TestCase):

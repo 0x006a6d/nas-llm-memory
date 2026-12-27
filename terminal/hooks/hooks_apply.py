@@ -304,10 +304,15 @@ def apply_manifest(dry_run=False):
 
 
 def _apply_manifest_locked(dry_run=False):
-    manifest = load_manifest()
+    manifest, manifest_ok = _read_json_strict(MANIFEST_PATH, {"hooks": []})
     state = _read_json(STATE_PATH, {})
     report = {"changed": [], "adopted": [], "added": [], "removed": [],
               "skipped": [], "backups": []}
+    if not (manifest_ok and isinstance(manifest, dict)
+            and isinstance(manifest.get("hooks"), list)):
+        # 空として進めると、配布済みのフックを全部消してしまう
+        report["error"] = f"manifest を読めないため何も変えません: {MANIFEST_PATH}"
+        return report
 
     targets = {"claude": _claude_settings_path(), "codex": CODEX_HOOKS_PATH}
     for target, path in targets.items():
@@ -394,6 +399,9 @@ def main():
             print(f"manifest が無いためスキップ: {MANIFEST_PATH}")
         return 0
     report = apply_manifest(dry_run=dry)
+    if report.get("error"):
+        print(f"hooks_apply: {report['error']}", file=sys.stderr)
+        return 1
     if not quiet:
         label = "(dry-run)" if dry else ""
         print(f"hooks_apply{label}: 変更 {len(report['changed'])} ファイル")

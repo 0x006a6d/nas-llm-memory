@@ -772,7 +772,7 @@ def spool_state():
 
 
 def _sync_state(spool):
-    """設定同期(SessionStartのgit pull)の成否。sync_worker.py が書く。
+    """設定同期(SessionStartと毎時のgit pull)の成否。sync_worker.py が書く。
 
     失敗を握りつぶしていたため、Mac miniで /usr/bin/git が壊れて設定同期が
     2週間止まっていたのに気づけなかった。ここに出して見えるようにする。

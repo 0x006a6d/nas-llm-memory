@@ -7,7 +7,9 @@
 (同じ command を matcher 違いで登録する構成があるため)。
 実行: python3 -m unittest discover tests
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -163,6 +165,31 @@ class ApplyManifestCase(unittest.TestCase):
         mod = load_hooks_apply(self.home, self.manifest)
         rows = mod.manifest_status()["rows"]
         self.assertEqual(rows[0]["state"]["claude"], "applied")
+
+
+class TestBrokenManifest(unittest.TestCase):
+    def test_broken_manifest_keeps_distributed_hooks(self):
+        """manifestが壊れているとき、配布済みのフックを消さずに失敗で終わる。"""
+        home = Path(tempfile.mkdtemp(prefix="ha-broken-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
+        manifest = home / "manifest.json"
+        manifest.write_text(json.dumps({"hooks": [
+            {"name": "gate", "event": "Stop", "command": "/gate.sh", "targets": ["codex"]}]}),
+            encoding="utf-8")
+        mod = load_hooks_apply(home, manifest)
+        target = home / ".codex" / "hooks.json"
+        with mock.patch.object(mod.sys, "argv", ["hooks_apply.py", "--quiet"]):
+            self.assertEqual(mod.main(), 0)
+            before = target.read_text(encoding="utf-8")
+            self.assertIn("/gate.sh", before)
+            for broken in ('{"hooks": [', "[]", "{}"):
+                manifest.write_text(broken, encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(mod.main(), 1, broken)
+                self.assertIn("manifest", err.getvalue())
+                self.assertEqual(target.read_text(encoding="utf-8"), before, broken)
 
 
 if __name__ == "__main__":

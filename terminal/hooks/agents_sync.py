@@ -52,7 +52,7 @@ def update_global_agents(config_dir) -> bool:
 
     書き換えたらTrue。Codex未使用端末(~/.codexが無い)では何もしない。
     呼び出しタイミング: senderの各実行時(SessionStart + 定期実行)。
-    indexはgit pullで更新されるため、pullが走る端末でのみ追随する。
+    indexはgit pull(SessionStartと毎時)で更新される。
     """
     codex_dir = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if not codex_dir.is_dir():

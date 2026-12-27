@@ -10,7 +10,7 @@
 [各端末 (Mac / WSL2)]
   SessionEnd hook → ~/.claude-spool/pending/ に JSON 書き出し (ネットワーク不使用)
   sender (SessionStart hook + 1時間おき cron/launchd) → NAS へ POST
-  SessionStart hook → ~/claude-config を git pull --ff-only
+  SessionStart hook と sender の定期実行 → ~/claude-config を git pull --ff-only
 
 [NAS]
   ingest API   : FastAPI (Docker), 自己署名 TLS + Bearer 認証, 受信時に秘密情報を正規表現マスク
@@ -35,7 +35,7 @@
    - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
    - `batch/config.json` の `engine`・`endpoint`・`roles.verify` で、事実の取り出しだけを OpenAI 互換のローカルのサーバーに回せる。`push` を false にすると、索引を配布せず `batch/index-unpublished/` に置く (項目の説明は `nas/batch/config.example.json`)
    - ユーザーの指示などの決まりは、印を付けた事実として `batch/rule.py` で登録する。要約に通さず、索引の先頭に文面のまま載せる。`index.md` は直接書かない (使い方は `rule.py` の冒頭)
-5. 各端末は次のセッション開始時に git pull で index を受け取る。全体の index は `~/.claude/CLAUDE.md` の @import で、プロジェクト別の index は登録したプロジェクトの `AGENTS.md` で注入する
+5. 各端末は Claude Code のセッション開始時と、1時間おきの sender の実行時に git pull で index を受け取る。pull の後には、フックの設定 (hooks_apply.py) とプロジェクトの登録 (routing_apply.py) も適用する。NAS 自身は夜間バッチが同じ clone にコミットするので、定期実行では pull しない (origin がローカルのパスかどうかで見分けるので、NAS では `ssh://` ではなくパスで clone する)。全体の index は `~/.claude/CLAUDE.md` の @import で、プロジェクト別の index は登録したプロジェクトの `AGENTS.md` で注入する
 
 ## DB スキーマ (claude_memory)
 
@@ -106,6 +106,8 @@ cron は `nas/batch/crontab.txt` を参考に登録する (配置は `terminal/s
 
 ```bash
 git clone ssh://NAS_USER@NAS_IP/volume2/claude-system/repos/claude-config.git ~/claude-config
+# NAS 自身では、ssh:// ではなくパスで clone する (定期実行の pull から外す目印になる)
+#   git clone /volume2/claude-system/repos/claude-config.git ~/claude-config
 NAS_IP=<NASのIP> ~/claude-config/setup/setup.sh
 ```
 

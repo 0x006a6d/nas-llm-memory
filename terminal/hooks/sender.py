@@ -32,6 +32,10 @@ try:
     import exclude
 except Exception:
     exclude = None
+try:
+    import sync_worker
+except Exception:
+    sync_worker = None
 
 SPOOL = Path.home() / ".claude-spool"
 CONFIG = SPOOL / "config.json"
@@ -1086,6 +1090,12 @@ def main():
 
 
 if __name__ == "__main__":
+    # 定期実行(cron/launchd)では、indexを配る前に設定リポジトリを取り込む
+    try:
+        if sync_worker is not None:
+            sync_worker.pull_scheduled(CONFIG_DIR)
+    except Exception:
+        pass
     try:
         main()
     except Exception:
