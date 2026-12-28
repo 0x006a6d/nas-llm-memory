@@ -5,6 +5,16 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.17.0] - 2026-12-29
+
+### skills: grove-insight、grove-search と文章規範3本を足す
+
+claude-config の skill に、調査用の grove-insight と grove-search を足した (O-368)。grove-search は、検索役を並列に走らせてリンクや変更履歴まで辿り、集めた資料をまとめる。grove-insight は、問いの木を伸ばして事実を集め、一本の報告に組み直す。検索役の既定は Codex で、使えなければ Claude Haiku になる。調査の作業場所は ~/research/ の下に作る。
+
+grove-insight が報告を書くときに読む文章規範として、yomiyasu、japanese-tech-writing-gen、cognitive-rhythm-writing も足した。yomiyasu はプラグイン 3.6.1 の中身の写しで、プラグインを更新したら写し直す。
+
+PDF の図表の照合は macOS 専用で、ほかの端末では動かない。
+
 ## [v0.16.0] - 2026-12-27
 
 ### 端末: 1時間おきの sender の実行でも設定リポジトリを取り込む
