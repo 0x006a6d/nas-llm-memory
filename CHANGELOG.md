@@ -5,6 +5,19 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.19.0] - 2026-12-29
+
+### 収集と配布: Muse を対象に加える
+
+Muse (Meta のアプリ) の会話と記憶を集め、索引を配る (O-372)。Muse のエージェントはクラウドの VM で動き、外からつなげないので、VM の側から中継の端末へ rsync で送る。中継の端末では sender が、届いたファイルを NAS へ送り、配る索引を置く。
+
+- `terminal/muse/muse_sync.sh` — VM で動かす同期。会話の抜粋 (conversation.md) と記憶 (MEMORY.md、memory/) を送り、索引とスキルを受け取る。設定で頼めば workspace の控えも送る
+- `terminal/muse/muse_import.py` — アプリの書き出し (zip) の manifest.json から、過去の会話を抜粋と同じ形に書き直す。zip は展開しない
+- sender — `~/.claude-spool/muse/in/` に届いたファイルを送る。会話は中身の sha256 で、記憶は大きさと更新時刻で、送り済みかどうかを見分ける。このフォルダが無い端末では何もしない
+- ingest — `agent='muse'` を受け付け、抜粋を turns に正規化する。`message_uuid` は Muse の message_id なので、同じ発言が複数の抜粋や書き出しに入っていても重複しない
+
+配置順は ingest が先。止めるには sync-exclude.txt に `home-muse` と書く。用意の手順は README の「Muse 対応」。
+
 ## [v0.18.0] - 2026-12-29
 
 ### 端末: Claude Code の設定を Codex・agy・Hermes へ配る変換プログラムを足す

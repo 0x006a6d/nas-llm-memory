@@ -22,7 +22,7 @@
 
 ## ディレクトリ
 
-- `terminal/` — 端末側。hooks (spool_write.py / sender.py / session_start.sh)、setup.sh、settings.json のテンプレート、sync-exclude.txt (収集除外リスト)
+- `terminal/` — 端末側。hooks (spool_write.py / sender.py / session_start.sh)、setup.sh、settings.json のテンプレート、sync-exclude.txt (収集除外リスト)、muse (Muse の VM で動かす同期と、書き出しの取り込み)
 - `nas/` — NAS 側。ingest API (FastAPI + スキーマ SQL)、docker-compose、夜間バッチ、バックアップ、purge、crontab
 
 ## データの流れ
@@ -160,6 +160,44 @@ agy の会話も同じ経路に載る。agy は会話ごとに `~/.gemini/antigr
 - 初回 — `agy-sent.jsonl` に載っていない会話は、送る条件 (5 分以上止まっている・作業フォルダが決まる) を初めて満たした走査で先頭から送る。sender を入れた端末では、手元に残っている agy の会話がこれで全部送られる (バックフィルを別に流す必要は無い)。送りたくない会話のフォルダは、sender が初めて動く前に sync-exclude.txt に書いておく
 - 除外 — hook 経路ではないので `NAS_MEMORY_DISABLE` は効かない。止めるには sync-exclude.txt に書く
 - 配置順 — ingest を先に更新すること (opencode と同じ理由)
+
+## Muse 対応
+
+Muse (Meta のアプリ) のエージェントは、端末の中ではなくクラウドの VM で動く。VM には外からつなげないので、sender が直接ファイルを読むことはできない。同期は VM の側から始め、sender の動いている端末のどれか 1 台を中継にする。
+
+```text
+[Muse の VM]  muse_sync.sh (Muse の定期実行で動かす)
+     │  rsync over ssh (VM から中継の端末へ。逆向きにはつながない)
+     ▼
+[中継の端末]  ~/.claude-spool/muse/in/   Muse から届いたファイル
+              ~/.claude-spool/muse/out/  Muse が持っていくファイル
+     │  sender.py の spool_muse()
+     ▼
+[NAS]         ingest (agent='muse')
+```
+
+- 収集 (会話) — Muse は会話の全文をファイルに持たない。記憶の整理などの裏の処理に渡す抜粋を `~/workspace/*/hidden_files/<ID>/conversation.md` として残し、約 1 日で消す。`terminal/muse/muse_sync.sh` がこれを中継の端末の `in/conversations/` へ送る (書いている途中の物を送らないよう、更新から 10 秒たっていない抜粋は次の回に送る)。sender は中身の sha256 を `~/.claude-spool/muse-sent.jsonl` に記録し、同じ中身は二度送らない。スプールに包んだファイルは `in/conversations/` から消す
+- 収集 (記憶) — `~/MEMORY.md` と `~/memory/` 以下の `.md` を `in/memory/` へ送り、sender が大きさか更新時刻の変わったファイルだけを auto_memory として送る
+- 蒸留 — ingest が抜粋を `agent='muse'` の turns に正規化する。`session_id` は `muse:<Chat ID>`、`message_uuid` は Muse の message_id なので、同じ発言が別の抜粋に入っていても、再送しても重複しない。役割は user と assistant をそのまま使い、それ以外は system にする。本文は引用の行 (行頭が `>`) だけを読む。device は `muse`、project_key は `home-muse` になる
+- 配布 (索引) — sender が general index を `out/index.md` に写し、muse_sync.sh が VM の `~/workspace/nas-memory/index.md` に置く。`~/AGENTS.md` には、このファイルを読むよう伝える節を 1 回だけ足す (`nas-memory:begin/end` の目印があれば触らない)。VM のシェルから `AGENTS.md` に書けないときは FAIL になるので、スクリプトの中の節を Muse に足してもらう
+- 配布 (スキル) — muse_sync.sh は `out/skills/<名前>/` (SKILL.md と skill.yaml) を `~/workspace/custom-skills/` に置き、自分が置いた記録のあるものだけを入れ替える・消す。Muse 側に同じ名前のスキルがあれば触らない。中継の端末で `out/skills/` を作る処理はまだ無いので、今は何も配られない
+- 過去の会話 — 抜粋に残っていない過去の会話は、アプリの設定の書き出し (zip) から取り込む。`python3 terminal/muse/muse_import.py <zip> --chat-id <Chat ID> --out <中継の端末の in/conversations の下のフォルダ>` が、zip の中の `manifest.json` だけを読み、発言を抜粋と同じ形の Markdown (1 日 1 ファイル) に書き直す。zip は展開しない。画像などの添付は取り込まない。書き出しには Chat ID が入っていないので、抜粋の `Chat ID:` の行から写して渡す。message_id は抜粋と同じなので、抜粋から取り込み済みの発言とは重複しない (添付や選択肢の書き方は抜粋と書き出しで違い、同じ発言は先に入ったほうの本文が残る)。sender の送信が済んだら、NAS で `nightly.py --extend-watermark` を実行する (「初回データ移行」の 4 と同じ。過去の発言を定常の夜間バッチではなく backfill-distill に回し、古い発言から出た事実が今の事実を置き換えないようにする)。定常の夜間バッチが動く前に行う。進める範囲に backfill 完了済みのプロジェクトの未処理の発言があると `--extend-watermark` は中止する (ほかの端末の発言が同じ時に届いているとき、`home-muse` の backfill が完了した後に追加で取り込んだとき)。中止したときは、取り込んだ過去の発言を定常の夜間バッチが新しい発言として扱う
+- 控え — 設定に `BACKUP_WORKSPACE=1` を書くと、VM の `~/workspace` を中継の端末の `in/backup/workspace/` へ送る (`node_modules`・`.bun-cache`・`audits`・`.hatch-browser` と 200MB を超えるファイルは除く)。VM を作り直したときに戻すための控えで、sender は読まない。VM 側で消えたファイルも控えには残す
+- 除外 — sync-exclude.txt に `home-muse` と書くと、sender は Muse から届いたファイルを送らず、索引も `out/` に写さない。除外している間に届いたファイルは `in/` に残り、除外を外すと送られる (Codex などの走査と違い、除外中の分が後から送られる)。送りたくない分は、除外を外す前に `in/` から消す (すでに置いた `out/index.md` は消さないので、配布を取り消すときは手で消す)
+
+### Muse 側の用意
+
+VM を作り直したとき (アプリのリセットなど) は、鍵・設定・定期実行が消えるので、次を最初からやり直す。作業は Muse に頼んで VM の中で行う。
+
+1. 中継の端末で `mkdir -p ~/.claude-spool/muse/{in/conversations,in/memory,in/backup,out}` を作る
+2. VM で `mkdir -p -m 700 ~/.ssh` の後に `ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519` で鍵を作り、公開鍵を中継の端末の `~/.ssh/authorized_keys` に、できることを絞って登録する。rrsync (rsync に同梱) を使うと、この鍵では受け渡しのフォルダの中の rsync だけができる:
+   `command="/usr/bin/rrsync -munge /home/<ユーザー>/.claude-spool/muse",restrict ssh-ed25519 AAAA...`
+   (`-munge` は、この鍵で送られたリンクを、たどれない形にして置く。muse_sync.sh はリンクを送らないので、同期には影響しない)
+3. VM の `~/.ssh/known_hosts` に中継の端末のホスト鍵を入れる。ssh は鍵と known_hosts を passwd のホームで探すので、muse_sync.sh は `~/.ssh` のものを明示して渡す
+4. `terminal/muse/muse_sync.sh` を VM の `~/workspace/nas-sync/` に置き、同じ場所に `config` を書く (項目はスクリプトの冒頭)。VM から外へ直接 ssh できないときは `PROXY_PORT` を書く。環境変数 `HTTPS_PROXY` のホストのその番号を、socat の PROXY で通す
+5. Muse に、このスクリプトを一定の間隔で実行する定期実行を登録してもらう。Muse は外の宛先への接続を、実行の文脈 (対話、定期実行のジョブ) ごとに人間に承認させる。定期実行の初回は承認待ちで失敗するので、アプリで承認してからもう一度実行する
+
+配置順は opencode と同じで、ingest を先に更新する。Postgres と ingest の接続情報は VM に置かない。
 
 新しいツールを収集対象に加えるときは、この 2 か所 (sender の走査 + ingest のパーサ) を足す。保存形式がツールごとに違うため共通化はしていない。
 

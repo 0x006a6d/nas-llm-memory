@@ -17,7 +17,9 @@ from psycopg.types.json import Json
 from psycopg_pool import ConnectionPool
 
 from exclude import is_excluded, load_entries, normalize_project_key
-from parsers import parse_agy, parse_codex_rollout, parse_opencode, parse_transcript
+from parsers import (muse_mask_transcript, parse_agy, parse_codex_rollout, parse_muse,
+                     parse_opencode,
+                     parse_transcript)
 
 # ---------------------------------------------------------------- 設定
 
@@ -106,6 +108,21 @@ def mask_value(value: Any) -> Any:
     return value
 
 
+def _mask_payload(payload: dict, kind: str, agent: str) -> dict:
+    """受信したペイロードにマスクをかける。
+
+    Muse の抜粋は Markdown で、本文は引用(行頭 '>')、発言の区切りは行頭の '##' など。
+    全体にそのままかけると、改行をまたぐパターンが行頭の記号を潰して区切りを読めなくし、
+    次の引用の行にある値は記号に邪魔されて潰れない。抜粋だけは引用を考えてかける。
+    """
+    text = payload.get("transcript")
+    if agent == "muse" and kind == "transcript" and isinstance(text, str):
+        rest = mask_value({k: v for k, v in payload.items() if k != "transcript"})
+        rest["transcript"] = muse_mask_transcript(text, mask_text)
+        return rest
+    return mask_value(payload)
+
+
 # ---------------------------------------------------------------- 収集除外 (§8.3 第二防衛線)
 
 _EXCLUDE_FILE = os.environ.get("SYNC_EXCLUDE_FILE")
@@ -148,7 +165,7 @@ async def ingest(request: Request) -> dict:
     if kind not in ("transcript", "auto_memory"):
         raise HTTPException(status_code=400, detail=f"unknown kind: {kind}")
     agent = payload.get("agent", "claude-code")
-    if agent not in ("claude-code", "codex", "opencode", "agy"):
+    if agent not in ("claude-code", "codex", "opencode", "agy", "muse"):
         raise HTTPException(status_code=400, detail=f"unknown agent: {agent}")
 
     # 収集除外(§8.3 第二防衛線)。200で応えて何も保存しない:
@@ -171,7 +188,7 @@ async def ingest(request: Request) -> dict:
         return {"excluded": True}
 
     # 1. マスクを適用してから生保存(生JSONにも秘密は残さない — §8.1)
-    payload = mask_value(payload)
+    payload = _mask_payload(payload, kind, agent)
     event_id = payload.get("event_id")
     event_id = str(event_id)[:100] if event_id else None
 
@@ -208,6 +225,7 @@ TRANSCRIPT_PARSERS = {
     "codex": parse_codex_rollout,
     "opencode": parse_opencode,
     "agy": parse_agy,
+    "muse": parse_muse,
 }
 
 
@@ -232,6 +250,13 @@ def _parse_and_insert(conn, kind: str, payload: dict, payload_id: int) -> dict:
             )
             inserted += cur.rowcount
         result = {"payload_id": payload_id, "parsed": len(rows), "inserted": inserted}
+        # 一部を取り込めなかったとき(パーサが warning を付けたとき)は、読めた分は保存し、
+        # 理由を parse_error に残す
+        warning = getattr(rows, "warning", None)
+        if warning:
+            conn.execute("UPDATE raw_payloads SET parse_error = %s WHERE id = %s",
+                         (str(warning)[:2000], payload_id))
+            result["parse_error"] = str(warning)[:200]
     else:  # auto_memory
         cur = conn.execute(
             """

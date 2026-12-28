@@ -14,6 +14,7 @@ import signal
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -48,6 +49,9 @@ OPENCODE_MIN_AGE = 300  # 書きかけ応答回避: 最終更新が5分以上前
 OPENCODE_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるmessage行の上限(初回走査の分割)
 AGY_MIN_AGE = 300  # 会話の途中回避: mtimeが5分以上前の会話記録のみ送る
 AGY_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるstep行の上限
+MUSE_MIN_AGE = 60     # 転送の途中回避: mtimeが1分以上前のファイルのみ送る
+MUSE_MAX_BYTES = 8_000_000   # これを超えるファイルは送らない(会話の抜粋は実測で最大 0.5MB)
+MUSE_HOME = "/home/hatch"    # Muse の作業場所(project_key と file_path の基準)
 # 会話1本を分けて送る大きさ。NASは1ペイロードをjsonbの1値に入れ、jsonbは全体で
 # 268,435,455バイトまでしか持てない
 TRANSCRIPT_CHUNK_BYTES = 100_000_000
@@ -989,6 +993,301 @@ def spool_agy():
         tmp.rename(state_path)
 
 
+def _muse_inside(root: Path, p: Path) -> bool:
+    """p の実体が root の中にあるか。途中のどこかがリンクで外を指していれば False。
+
+    受け渡しのフォルダには Muse の鍵で書けるので、リンクを置かれても、その先を
+    読まない・消さない・書かないようにする。
+    """
+    try:
+        p.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _muse_read(f: Path, st) -> bytes:
+    """確かめたときと同じファイルを、リンクをたどらずに開いて読む。違えば OSError。
+
+    確かめてから開くまでの間に、同じ名前をリンクや別のファイルに差し替えられても読まない。
+    """
+    # O_NONBLOCK: 名前付きパイプに差し替えられても、開くところで待ち続けない
+    fd = os.open(f, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as fh:
+        cur = os.fstat(fh.fileno())
+        if (cur.st_ino, cur.st_dev) != (st.st_ino, st.st_dev) or not stat.S_ISREG(cur.st_mode):
+            raise OSError("file changed")
+        data = fh.read(MUSE_MAX_BYTES + 1)
+    if len(data) > MUSE_MAX_BYTES:
+        raise OSError("file grew")    # 確かめた後に伸びた。次の回に大きさから見直す
+    return data
+
+
+def _muse_return(claim: Path, back, conv) -> None:
+    """名前を付け替えて預かった会話を、受け取りフォルダへ戻す(消さずに次の回で読む)。
+
+    元の名前(back)に新しい物が届いていれば、預かった物のほうを捨てる(新しいほうを読む)。
+    元の名前へ戻せないときは、受け取りフォルダの直下に別の名前で置く
+    (conv が None のときは置かず、預かったまま残す)。
+    リンクなど、通常のファイルでない物は戻さずに消す(読まない物。os.link は環境によって
+    リンクの先の実体に別名を付けるので、戻すと次の回に通常のファイルとして読まれる)。
+    """
+    try:
+        if not stat.S_ISREG(os.lstat(claim).st_mode):
+            os.unlink(claim)
+            return
+        if back is not None:
+            try:
+                os.link(claim, back)        # 上書きしない
+                os.unlink(claim)
+                return
+            except FileExistsError:
+                os.unlink(claim)
+                return
+            except OSError:
+                pass
+        if conv is not None:
+            os.rename(claim, conv / f"returned-{os.lstat(claim).st_ino}.md")
+    except OSError:
+        pass
+
+
+def _muse_md_files(base: Path) -> list:
+    """base 以下の .md を名前の順に返す。リンクになったフォルダはたどらない。"""
+    found = []
+    for cur, dirs, files in os.walk(base, followlinks=False):
+        dirs.sort()
+        found.extend(Path(cur) / n for n in files if n.endswith(".md"))
+    return sorted(found)
+
+
+def _muse_stage_index(root: Path) -> None:
+    """general の索引を Muse が持っていく場所(root/out)へ写す。中身が同じなら書かない。"""
+    src = CONFIG_DIR / "memory" / "general" / "index.md"
+    if not src.is_file():
+        return
+    out = root / "out"
+    if out.is_symlink():
+        return
+    data = src.read_bytes()
+    dst = out / "index.md"
+    try:
+        # 大きさが同じ通常のファイルのときだけ、リンクをたどらずに開いて比べる
+        st = os.stat(dst, follow_symlinks=False)
+        if (stat.S_ISREG(st.st_mode) and st.st_size == len(data)
+                and _muse_read(dst, st) == data):
+            return
+    except OSError:
+        pass
+    out.mkdir(parents=True, exist_ok=True)
+    if not _muse_inside(root, out):
+        return
+    tmp = out / ".index.md.tmp"
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    # 新しく作れたときだけ書く(同じ名前のリンクを置かれても、その先には書かない)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    tmp.rename(dst)
+
+
+def spool_muse():
+    """Muse から届いたファイルの走査。
+
+    Muse は外からつなげないクラウドの VM で動くので、会話と記憶は Muse 側の同期の処理が
+    この端末の ~/.claude-spool/muse/in/ へ置き、~/.claude-spool/muse/out/ から持っていく
+    (terminal/muse/muse_sync.sh)。Muse の鍵を rrsync で ~/.claude-spool/muse だけに
+    絞れるよう、受け渡しはこの1つのフォルダの中で済ませる。
+      in/conversations/**/*.md  裏の処理に渡された会話の抜粋(conversation.md)
+      in/memory/**/*.md         Muse の記憶(MEMORY.md と memory/ 以下)
+      out/index.md              配る索引(general)。この関数が毎回写す
+    - 会話: 中身の sha256 を muse-sent.jsonl に記録し、同じ中身は二度送らない。
+      Muse 側に抜粋が残っている間は毎回同じファイルが届くので、名前ではなく中身で見分ける。
+      スプールに包んだファイルは受け取りフォルダから消す
+    - 記憶: (相対パス, 大きさ, mtime) が前回と違うファイルだけを auto_memory として送る。
+      ファイルは残す(Muse 側の rsync が差分だけを送れるように)
+    - device は 'muse'、project_dir は Muse の作業場所。project_key は home-muse になり、
+      止めるには sync-exclude.txt に home-muse と書く(索引を out/ に写すのも止まる)
+    """
+    if exclude is None:
+        return  # 除外判定なしで新規収集経路を動かさない(fail-closed)
+    root = SPOOL / "muse"
+    if not root.is_dir():
+        return  # Muse を中継しない端末
+    inbox = root / "in"
+    device = "muse"
+    excludes = exclude.load_entries(CONFIG_DIR / "sync-exclude.txt")
+    if exclude.is_excluded(
+            excludes,
+            project_key=exclude.normalize_project_key(None, MUSE_HOME, device),
+            project_dir=MUSE_HOME):
+        return  # 除外したら、集めるのも配るのも止める(置いてある索引は消さない)
+    try:
+        _muse_stage_index(root)
+    except Exception:
+        pass    # 配る側の失敗で、集める側を止めない
+    if not inbox.is_dir() or not _muse_inside(root, inbox):
+        return
+    state_path = SPOOL / "muse-sent.jsonl"
+    seen = set()     # 送った会話の sha256
+    mem = {}         # 記憶: 相対パス -> (大きさ, mtime)
+    if state_path.exists():
+        for line in state_path.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+                if "sha256" in r:
+                    seen.add(r["sha256"])
+                else:
+                    mem[r["path"]] = (r["size"], r["mtime"])
+            except Exception:
+                pass
+    pending = SPOOL / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    changed = False
+
+    def put(obj, event_id):
+        tmp = pending / (event_id + ".json.tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        tmp.rename(pending / (event_id + ".json"))
+
+    def ready(f):
+        """送ってよいファイルなら stat、まだ・対象外なら None。"""
+        # rsync の書きかけ(.名前.XXXXXX)と、リンク、実体が受け取りフォルダの外にあるものは読まない
+        if f.is_symlink() or not f.is_file() or not _muse_inside(inbox, f):
+            return None
+        if any(part.startswith(".") for part in f.relative_to(inbox).parts):
+            return None
+        try:
+            str(f).encode("utf-8")      # UTF-8 に直せない名前は、記録にも送信にも書けない
+        except UnicodeError:
+            return None
+        try:
+            st = os.stat(f, follow_symlinks=False)
+        except OSError:
+            return None
+        # 中身(mtime)か名前・属性(ctime)が変わってから間もないものは、次の回に回す
+        if now - st.st_mtime < MUSE_MIN_AGE or now - st.st_ctime < MUSE_MIN_AGE:
+            return None
+        return st if st.st_size > 0 else None
+
+    conv = inbox / "conversations"
+    claim = SPOOL / "muse-claim.md"
+    # 預かった物を戻す先。リンクに差し替えられていたら、その先には書かない
+    conv_back = conv if not conv.is_symlink() and _muse_inside(inbox, conv) else None
+    if conv.is_dir() and os.path.lexists(claim):
+        _muse_return(claim, None, conv_back)    # 前の回が途中で止まって残った物。読み直す
+    for f in _muse_md_files(conv) if conv.is_dir() else []:
+        st = ready(f)
+        if st is None:
+            continue
+        if st.st_size > MUSE_MAX_BYTES:
+            # 送れない大きさ。黙って残さず、rejected/ へ移して理由を残す
+            # (Muse 側に抜粋が残っている間は、次の同期でまた届いて同じ名前に上書きされる)
+            name = "muse-" + f.relative_to(inbox).as_posix().replace("/", "_")
+            try:
+                (SPOOL / "rejected").mkdir(parents=True, exist_ok=True)
+                # 確かめた後に差し替わっていたら動かさない(受け取りフォルダの外の物を移さない)
+                again = os.stat(f, follow_symlinks=False)
+                if (not _muse_inside(inbox, f)
+                        or (again.st_ino, again.st_dev) != (st.st_ino, st.st_dev)):
+                    continue
+                f.rename(SPOOL / "rejected" / name)
+                with open(SPOOL / "rejected.log", "a", encoding="utf-8") as log:
+                    log.write(f"{time.strftime('%F %T')} {name} "
+                              f"too large ({st.st_size} bytes)\n")
+            except OSError:
+                pass
+            continue
+        try:
+            data = _muse_read(f, st)
+        except OSError:
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in seen:
+            # NUL は ingest の生データの保存(jsonb)に入らないので除く
+            text = data.decode("utf-8", "replace").replace("\x00", "")
+            # 1つ目の会話の ID だけを探す(後の会話の ID を1つ目に付けない)
+            heads = [h.start() for h in re.finditer(r"^# ", text, re.M)]
+            if heads and re.search(r"^## \[source:", text[:heads[0]], re.M):
+                first = text[:heads[0]]     # 最初の見出しの前に発言がある。そこが1つ目の会話
+            else:
+                first = text[:heads[1]] if len(heads) > 1 else text
+            m = re.search(r"^Chat ID:[ \t]*(\S+)[ \t]*$", first, re.M)
+            event_id = "muse-" + digest[:40]
+            put({
+                "device": device,
+                "kind": "transcript",
+                "agent": "muse",
+                "event_id": event_id,
+                # 1ファイルに複数の会話が入るときは、ingest 側のパーサが見出しごとに分ける
+                "session_id": m.group(1) if m else None,
+                "project_dir": MUSE_HOME,
+                "git_remote_url": None,
+                "git_branch": None,
+                "transcript": text,
+                "source_path": str(f.relative_to(inbox)),
+                "client_version": None,
+                "captured_at": _iso(now),
+            }, event_id)
+            seen.add(digest)
+            changed = True
+        # スプールに包んだ(か、送った中身と同じ)ので受け取りフォルダから消す。
+        # 確かめてから消すと、その間に同じ名前で置かれた新しい物を消しうるので、
+        # 先に sender の側へ名前を付け替えてから確かめる。読んだ物と違えば元の名前に戻す
+        try:
+            os.rename(f, claim)
+            cur = os.stat(claim, follow_symlinks=False)
+            if (cur.st_ino, cur.st_size, cur.st_mtime_ns) == (
+                    st.st_ino, st.st_size, st.st_mtime_ns):
+                os.unlink(claim)
+            else:
+                _muse_return(claim, f, conv_back)
+        except OSError:
+            pass
+
+    memdir = inbox / "memory"
+    for f in _muse_md_files(memdir) if memdir.is_dir() else []:
+        st = ready(f)
+        if st is None or st.st_size > MUSE_MAX_BYTES:
+            continue
+        rel = f.relative_to(memdir).as_posix()
+        sig = (st.st_size, int(st.st_mtime))
+        if mem.get(rel) == sig:
+            continue
+        try:
+            content = _muse_read(f, st).decode("utf-8", "replace").replace("\x00", "")
+        except OSError:
+            continue
+        event_id = "muse-mem-" + hashlib.sha1(
+            f"{rel}:{sig[0]}:{sig[1]}".encode("utf-8")).hexdigest()
+        put({
+            "device": device,
+            "kind": "auto_memory",
+            "agent": "muse",
+            "event_id": event_id,
+            "project_dir": MUSE_HOME,
+            "git_remote_url": None,
+            "file_path": f"{MUSE_HOME}/{rel}",
+            "content": content,
+            "file_mtime": _iso(st.st_mtime),
+            "captured_at": _iso(now),
+        }, event_id)
+        mem[rel] = sig
+        changed = True
+
+    if changed:
+        lines = [json.dumps({"sha256": d}) for d in sorted(seen)]
+        lines += [json.dumps({"path": p, "size": s, "mtime": m}, ensure_ascii=False)
+                  for p, (s, m) in sorted(mem.items())]
+        tmp = state_path.with_name(state_path.name + ".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.rename(state_path)
+
+
 def register_agy_bridge(wait=10):
     """agy にフックの橋渡しを登録する (agy の設定フォルダがある端末だけ)。
 
@@ -1067,7 +1366,8 @@ def main():
     except OSError:
         return  # 既に別のsenderが動いている
 
-    # Codex rollout・opencode DB・agy 会話記録の走査(失敗しても通常送信は続ける)
+    # Codex rollout・opencode DB・agy 会話記録・Muse から届いたファイルの走査
+    # (失敗しても通常送信は続ける)
     try:
         spool_codex()
     except Exception:
@@ -1078,6 +1378,10 @@ def main():
         pass
     try:
         spool_agy()
+    except Exception:
+        pass
+    try:
+        spool_muse()
     except Exception:
         pass
     # indexの配布(Codex追補§3): general→~/.codex/AGENTS.md、

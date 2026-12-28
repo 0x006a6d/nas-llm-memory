@@ -7,8 +7,11 @@ NAS外でもそのままテストできる。
 - parse_codex_rollout   : Codex CLI の rollout JSONL(role正規化・決定的ID)
 - parse_opencode        : opencode の SQLite を sender が JSONL 化したもの
 - parse_agy             : agy (Antigravity CLI) の transcript_full.jsonl
+- parse_muse            : Muse の conversation.md (裏の処理に渡される会話の抜粋)
+- muse_mask_transcript  : Muse の抜粋に、引用を考えてマスクをかける
 """
 import datetime
+import hashlib
 import json
 import re
 
@@ -505,3 +508,223 @@ def parse_agy(payload: dict, payload_id: int) -> list[dict]:
             "originator": originator,
         })
     return rows
+
+
+# ---------------------------------------------------------------- Muse
+
+_MUSE_CHAT = re.compile(r"^Chat ID:\s*(\S+)\s*$")
+# \d を ASCII の数字だけにする(全角などの数字は Postgres が時刻として受け付けない)
+_MUSE_HEAD = re.compile(r"^## \[source:([0-9]+)\]\s+(\S+)")
+_MUSE_META = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z) \(UTC\)"
+    r"(?: · message_id: `([^`]+)`)?\s*$")
+
+
+def _muse_body(lines: list) -> str:
+    """1つの発言の本文。引用の行(行頭 '>')の中身をつなぐ。"""
+    return "\n".join(ln[2:] if ln.startswith("> ") else ln[1:] for ln in lines).strip("\n")
+
+
+def _muse_ts_ok(ts: str) -> bool:
+    """形の合った時刻が、日付として成り立つか(13月などは Postgres が拒否し、
+    同じ抜粋の発言が全部戻る)。"""
+    try:
+        datetime.datetime(int(ts[0:4]), int(ts[5:7]), int(ts[8:10]),
+                          int(ts[11:13]), int(ts[14:16]), int(ts[17:19]))
+    except ValueError:
+        return False
+    return True
+
+
+class ParsedRows(list):
+    """パーサの戻り値。取り込めなかったものがあるとき、warning に理由を入れる。"""
+    warning = None
+
+
+def muse_mask_transcript(text: str, mask) -> str:
+    """Muse の抜粋に、引用を考えてマスク(mask: 文字列 -> 文字列)をかける。
+
+    '#' 始まりの行(見出し)から次の '#' 始まりの行までを1つの節として扱う。
+    parse_muse は1つの節の引用の行を全部つないで本文にするので、マスクも同じ単位でかける。
+    - 節の中の引用の行(行頭 '>')は、間に引用でない行があっても全部つなぎ、'>' を外して
+      まとめてかけ、'>' を付け直す。値が次の行にあっても潰れる
+    - 節の中の残りの行も、まとめてかける(引用になっていない複数行の秘密鍵も潰れる)
+    - 見出しは1行だけでかける。前の行から続くパターンに行頭の記号を潰されて、
+      区切りを読めなくなることが無い
+    - Chat ID の行と時刻の行は、マスクのパターンに合わなければそのまま残す。合うときは、
+      ID を元の ID から決まる別の名前(redacted-…)に替える。パターンの置き換えのままにすると、
+      別の発言が同じ ID になって保存されなくなる
+    """
+    out: list = []
+    section: list = []   # (種類, 行)。種類: True = 引用、False = それ以外、None = そのまま残す行
+
+    def close():
+        lines = [ln for _, ln in section]
+        for quoted in (True, False):
+            idx = [i for i, (q, _) in enumerate(section) if q is quoted]
+            if not idx:
+                continue
+            if quoted:
+                before = [ln[2:] if ln.startswith("> ") else ln[1:]
+                          for q, ln in section if q is True]
+            else:
+                before = [lines[i] for i in idx]
+            after = mask("\n".join(before)).split("\n")
+            if after == before:
+                continue             # 変わらなければ、元の行をそのまま残す
+            if quoted:
+                # 空の行は '>' だけで書く(CRLF のときは行末の CR が残っている)
+                after = ["> " + ln if ln.strip("\r") else ">" + ln for ln in after]
+            if len(after) == len(idx):
+                for i, ln in zip(idx, after):
+                    lines[i] = ln
+            else:
+                # 行の数が変わった(複数行がひとつに潰れた)。最初の位置にまとめて置く
+                lines[idx[0]] = "\n".join(after)
+                for i in idx[1:]:
+                    lines[i] = None
+        out.extend(ln for ln in lines if ln is not None)
+        section.clear()
+
+    for line in text.split("\n"):
+        if line.startswith(">"):
+            section.append((True, line))
+            continue
+        bare = line.rstrip("\r")
+        m = _MUSE_CHAT.match(bare) or _MUSE_META.match(bare)
+        if m:
+            ident = m.group(m.lastindex) if m.lastindex else None
+            if ident and mask(line) != line:
+                alias = "redacted-" + hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
+                at = m.start(m.lastindex)
+                line = line[:at] + alias + line[at + len(ident):]
+            section.append((None, line))
+        elif bare.startswith("#"):
+            close()
+            out.append(mask(line))
+        else:
+            section.append((False, line))
+    close()
+    return "\n".join(out)
+
+
+def parse_muse(payload: dict, payload_id: int) -> list[dict]:
+    """Muse の conversation.md をturns行のリストへ。
+
+    Muse は会話の全文をファイルに持たず、裏の処理(記憶の整理など)に渡す抜粋を
+    実行のたびに conversation.md として残す。1ファイルに複数の会話が入りうる:
+      # <会話の名前> / Chat ID: <ID> / ## [source:N] <役割> [NEW] /
+      <時刻> (UTC) · message_id: `<ID>` / > 本文(引用)
+    - 役割は user / assistant をそのまま使い、それ以外は system
+      (夜間の蒸留は user の行を本人の発言として根拠にする)
+    - message_uuid: Muse の message_id(再送しても、別の抜粋に同じ発言が入っても同じ = 冪等)。
+      無い発言は会話ID・時刻・役割・本文から決定的に作る
+    - session_id: 'muse:' プレフィックス + Chat ID(無ければペイロードの session_id)。
+      2つ目以降の会話に Chat ID の行が無いときは、前の会話の ID を引き継がず 'unknown' にする
+    - 本文は引用の行(行頭 '>')だけ。Muse は本文を必ず引用にするので、引用でない行は
+      見出し・ID・時刻のどれかとして読み、どれでもなければ読み飛ばす
+    - 発言の見出しでない '#' 始まりの行(会話の見出し、「## Summary of the earlier part」
+      など)で発言は終わる。その下の引用は発言ではないので取り込まない
+    - 時刻の行を読めない発言は、どの発言か決められないので取り込まない。読めた発言は返し、
+      読めなかった件数を戻り値の warning に入れる(ingest が parse_error に残す)。
+      引用の行があるのに発言を1件も読めなかったとき、発言の中に引用でない行があったときも
+      warning を付ける。
+      Muse 側の形が変わったときに、黙って落とさないため
+    """
+    device = payload.get("device", "unknown")
+    project_key = normalize_project_key(
+        payload.get("git_remote_url"), payload.get("project_dir"), device
+    )
+    chat_id = payload.get("session_id") or "unknown"
+    started = False   # 会話がもう始まっているか(見出し・Chat ID・発言のどれかを読んだ)
+    rows: list[dict] = []
+    cur = None   # 組み立て中の発言: [役割, 時刻, message_id, 本文の行]
+    untimed = 0  # 時刻の行を読めなかった発言の数
+    quoted = 0   # 引用の行の数(発言の外のものも含む)
+    stray = 0    # 発言の中にあった、引用でも時刻でもない行の数
+
+    def flush():
+        nonlocal untimed
+        if cur is None:
+            return
+        if cur[1] is None:
+            if _muse_body(cur[3]).strip():
+                untimed += 1
+            return
+        role = cur[0] if cur[0] in ("user", "assistant") else "system"
+        # NUL と単独のサロゲートは Postgres に入らず、チャンクの turns が全部戻るので除く
+        content = _muse_body(cur[3]).replace("\x00", "") \
+            .encode("utf-8", "replace").decode("utf-8")
+        if not content.strip():
+            return
+        mid = cur[2] or "h-" + hashlib.sha1(
+            f"{chat_id}\n{cur[1]}\n{cur[0]}\n{content}".encode("utf-8")).hexdigest()
+        rows.append({
+            "device": device,
+            "project_key": project_key,
+            "session_id": f"muse:{chat_id}",
+            "message_uuid": mid,
+            "role": role,
+            "content": content,
+            "ts": cur[1],
+            "cwd": payload.get("project_dir"),
+            "git_branch": None,
+            "model": None,
+            "payload_id": payload_id,
+            "agent": "muse",
+            "originator": None,
+        })
+
+    # 改行だけで分ける(splitlines は本文中の U+2028 でも切る)
+    for line in (payload.get("transcript") or "").split("\n"):
+        line = line.rstrip("\r")
+        if line.startswith(">"):          # 引用の中は本文。見出しに見える行もここで止まる
+            quoted += 1
+            if cur is not None:
+                cur[3].append(line)
+            continue
+        m = _MUSE_HEAD.match(line)
+        if m:
+            flush()
+            cur = [m.group(2), None, None, []]
+            started = True
+            continue
+        if line.startswith("# "):         # 次の会話
+            flush()
+            cur = None
+            if started:                   # 前の会話の ID を引き継がない(見出しの無い会話の後も)
+                chat_id = "unknown"
+            started = True
+            continue
+        if line.startswith("#"):          # 発言ではない節。下の引用を前の発言に足さない
+            flush()
+            cur = None
+            continue
+        m = _MUSE_CHAT.match(line)
+        if m and cur is None:
+            chat_id = m.group(1)
+            started = True
+            continue
+        if cur is None:
+            continue
+        m = _MUSE_META.match(line)
+        if m and cur[1] is None and not cur[3] and _muse_ts_ok(m.group(1)):
+            cur[1], cur[2] = m.group(1), m.group(2)
+        elif cur[1] is not None and line.strip():
+            stray += 1     # 本文は引用のはず。Muse 側の形が変わったかもしれない
+    flush()
+    out = ParsedRows(rows)
+    notes = []
+    if untimed:
+        notes.append(f"時刻の行を読めない発言を {untimed} 件、取り込んでいません")
+    elif not rows and quoted:
+        notes.append(f"引用が {quoted} 行ありますが、発言を1件も読めませんでした")
+    if stray:
+        notes.append(f"発言の中の引用でない行を {stray} 行、取り込んでいません")
+    nameless = sum(r["session_id"] == "muse:unknown" for r in rows)
+    if nameless:
+        # 別の会話の発言が同じ muse:unknown に混ざるので、画面に出す
+        notes.append(f"Chat ID の分からない発言が {nameless} 件あります")
+    if notes:
+        out.warning = "muse: " + " / ".join(notes)
+    return out
