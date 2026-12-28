@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """agy (Antigravity CLI) のフックから、Claude Code 用のフックをそのまま動かす橋渡し。
 
-agy の hooks.json には、この 1 本だけを PreToolUse と Stop に登録する。
-橋渡しは Claude Code の設定 (~/.claude/settings.json) の hooks を毎回読み、
+agy の hooks.json には、この 1 本だけを PreToolUse・PreInvocation・Stop に登録する。
+橋渡しは Claude Code の設定 (~/.claude/settings.json) と有効なプラグインの hooks を毎回読み、
 同じイベントに登録されているフックを Claude Code と同じ入力で動かして、
 結果を agy の書式に直して返す。Claude Code 側にフックを足せば agy にも効くので、
 フックを足すたびに agy 用の設定を書き足す必要はない。
@@ -18,12 +18,16 @@ agy の hooks.json には、この 1 本だけを PreToolUse と Stop に登録�
     {"decision": "deny"}。permissionDecision: allow は {"decision": "auto_approve"}、ask は {"decision": "force_ask"} (必ず確認を出す)、
     defer (保留) と updatedInput (入力の書き換え) は agy で同じに表せないので {"decision": "deny"}
   - 出力 (Stop): 終了コード 2 と decision: block は {"decision": "continue"}
+  - 発言時 (UserPromptSubmit): agy 1.6.4 の hooks.json に同じイベントは無い。モデルを呼ぶたびに動く
+    PreInvocation のうち、発言の直後の 1 回目 (invocationNum が 0) だけで動かす。additionalContext と JSON でない
+    標準出力は injectSteps の systemMessage、止める判定は errorMessage と terminationBehavior: terminate にする
 
-動かさないフック: type が command でないもの、if 条件つきのもの、async: true のもの
+動かさないフック: type が command でないもの、if 条件が Bash の全部・先頭・完全一致の形でないもの、async: true のもの
 (asyncRewake も同じ)、shell が bash 以外のもの (理由は claude_hooks の説明)。同じイベントのフックは Claude Code と同じく同時に動かす。
 
 agy は終了コード 2 では止まらない (0 で JSON を返す決まり) ので、この橋渡しは常に 0 で終わる。
-橋渡し自身が失敗したときは止めない (agy 1.5.25 の利用者フックと同じ fail-open)。
+橋渡し自身が失敗したときは止めない (agy 1.5.25 の利用者フックと同じ fail-open)。ただし、動かすフックを選ぶ処理の
+失敗では、止めるフックがあったかもしれないので、道具を止める。
 
 登録: sender.py の main() が、送信の設定を見る前に毎回 register_agy_bridge() → register_within(10)
 → register() と呼ぶ (待つのは 10 秒まで。失敗しても送信は続ける)。手動は python3 agy_hook_bridge.py --register。
@@ -31,6 +35,7 @@ agy の設定フォルダ (~/.gemini/config) がある端末でだけ、hooks.js
 項目をこの橋渡しに向ける。手書きのほかの項目には触れない。
 
 対応の外:
+  - ツール前フックの additionalContext。agy のツール前フックの答えに、モデルへ文を渡す項目が無い
   - 最初から読み込む MCP の道具 (eager。名前は mcp_<server>_<tool>)。サーバ名と道具名の切れ目が名前から
     決まらないので、Claude Code の mcp__<server>__<tool> に直さない (遅れて読み込む call_mcp_tool は直す)
   - 作業フォルダを信頼するかどうかの確認 (フックを動かすかどうかは agy の側の決まり。橋渡しが動かすのは
@@ -55,12 +60,16 @@ agy の設定フォルダ (~/.gemini/config) がある端末でだけ、hooks.js
   AGY_BRIDGE_SETTINGS  読む設定ファイル (既定 ~/.claude/settings.json)
   AGY_BRIDGE_SKIP      動かさないフックのコマンドに一致する正規表現
                        (既定 agent-state-hook: Claude Code のペインの状態を書くフック)
+                       指定すると既定の式と置き換わる。codex プラグイン (codex@openai-codex) のフックは、
+                       この式とは別にプラグインの名前で除くので、何を指定しても動かさない (SKIP_PLUGINS)
 """
 import codecs
+import contextlib
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -68,9 +77,16 @@ import tempfile
 import threading
 import time
 
-HOME = os.path.expanduser("~")
+try:
+    import fcntl
+except ImportError:      # Windows の Python
+    fcntl = None
+
+HOME =os.path.expanduser("~")
 CACHE_DIR = os.path.join(HOME, ".cache", "agy-hook-bridge")
-EVENTS = ("PreToolUse", "Stop")
+# agy のイベント -> Claude Code のイベント
+EVENTS = {"PreToolUse": "PreToolUse", "PreInvocation": "UserPromptSubmit", "Stop": "Stop"}
+TOOL_EVENTS = ("PreToolUse", "PostToolUse")     # matcher と if 条件を見るイベント
 DEFAULT_TIMEOUT = 600    # timeout を書いていないフックの制限時間 (Claude Code の既定と同じ。実際は全体の持ち時間で切れる)
 HOOK_TIMEOUT = 90        # agy の hooks.json に書く、この橋渡しの制限時間 (秒)
 DEADLINE_MARGIN = 20     # 打ち切られる前に答えを返すための余裕 (秒)。結果の待ち (RESULT_GRACE)・記録の写しの後始末
@@ -156,6 +172,8 @@ def resolve(path):
     return real
 
 
+UNSELECTED = ("（動かすフックを選ぶ処理が失敗し、フックで調べられないので止めた。Claude Code の設定ファイルと"
+              "プラグインの一覧が、JSON として読めるかを確かめる）")
 UNCHECKED_PATH = ("（パスの指す先を時間の内に確かめられなかった。フックが調べるファイルと道具が開くファイルが"
                   "同じと言えないので止めた）")
 AMBIGUOUS_PATH = ("（このパスは、読み方 (相対パスの基準、リンクと「..」の順) によって別のファイルを指す。"
@@ -300,18 +318,19 @@ def remove_stale_copies():
             pass
 
 
-def write_transcript(src, conversation_id, cwd="", made=None, cancel=None):
+def write_transcript(src, conversation_id, cwd="", made=None, cancel=None, reader=None):
     """agy の記録を写した Claude Code の形の記録を書き、(パス, 行の並び) を返す。
     記録を読めなければ ("", [])。読めたが写しを作れなければ ("", 行の並び) (直前の返事などは渡せる)。
 
     made (一覧) があれば、写しを作る前にそのパスを入れる (呼んだ側が、途中までの写しも消せる)。
     cancel (threading.Event) が立っていたら、作らないか、作ったものを消して ("", []) を返す
     (呼んだ側が待つのをやめた後)。
+    reader は記録の読み方 (無ければ agy の記録の形。Codex の橋渡しが差し替える)。
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id or ""):
         return "", []
     try:
-        entries = read_entries(src, cwd)
+        entries = (reader or read_entries)(src, cwd)
     except Exception:
         return "", []
     try:
@@ -487,52 +506,453 @@ def js_regex(rx):
     return None if in_class else "".join(out)
 
 
-def expand_project_dir(text, project_dir):
-    """シェルを通さない形のコマンドと引数にある $CLAUDE_PROJECT_DIR を置き換える。"""
-    return re.sub(r"\$\{CLAUDE_PROJECT_DIR\}|\$CLAUDE_PROJECT_DIR(?![A-Za-z0-9_])", lambda m: project_dir, text)
+def expand_project_dir(text, project_dir, env=None):
+    """シェルを通さない形のコマンドと引数にある $CLAUDE_PROJECT_DIR と、env (プラグインの環境変数) の ${名前} を置き換える。
+
+    1 回でまとめて置き換える。入れた値の中に ${名前} と読める文字があっても、もう一度は置き換えない。
+    """
+    values = dict(env or {}, CLAUDE_PROJECT_DIR=project_dir)
+    return re.sub(r"\$\{([A-Za-z0-9_]+)\}|\$(CLAUDE_PROJECT_DIR)(?![A-Za-z0-9_])",
+                  lambda m: values.get(m[1] or m[2], m[0]), text)
+
+
+@contextlib.contextmanager
+def file_lock(path, wait=None):
+    """path のロックを取っている間だけ中を動かす。wait 秒 (None なら無期限) で取れなければ TimeoutError。
+
+    待つのを呼び出したスレッドで行うので、「取れなかった」と答えた後に中が動くことは無い。
+    """
+    with open(path, "w") as lock:
+        until = None if wait is None else time.monotonic() + wait
+        while fcntl:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if until is not None and time.monotonic() >= until:
+                    raise TimeoutError("%s 秒待ってもロックを取れない: %s" % (wait, path)) from None
+                time.sleep(0.1)
+        yield
+
+
+# 名前だけのコマンドを探す場所。PATH の短い cron からも見つかるよう、決めておく
+COMMAND_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")
+
+
+def find_command(command, home, use_path=False):
+    """コマンドの実体のパス。無ければ None。
+
+    use_path なら PATH も見る。順は ~/.local/bin、PATH、残りの決まった場所。付けなければ、cron と端末で結果が変わらない。
+    """
+    paths = [command] if os.path.isabs(command) else \
+        [os.path.join(d.replace("~", str(home)), command) for d in COMMAND_DIRS]
+    if use_path:
+        paths.insert(1, shutil.which(command))
+    return next((p for p in paths if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def behind_link(path):
+    """開けなかった path がリンクか、途中のフォルダが切れたリンクか。そうなら「置いていない」とは言えない。"""
+    path = os.path.abspath(path)
+    if os.path.islink(path):
+        return True
+    while os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+        if os.path.islink(path) and not os.path.exists(path):
+            return True
+    return False
+
+
+def load_if_placed(path, default):
+    """JSON のファイルを読む。置いていなければ default。リンク先が無いときや、中身が壊れているときは例外。"""
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        if behind_link(path):
+            raise
+        return default
+
+
+REREAD_WAITS = (0.2, 0.2)       # 読めなかったときに、読み直すまで置く間 (秒)
+
+
+def reread(fn, *args):
+    """fn(*args)。読めなければ、間を置いて読み直す。書き換えの途中では、空や書きかけに見えたり、一瞬無くなったりする。"""
+    for wait in REREAD_WAITS:
+        try:
+            return fn(*args)
+        except (OSError, ValueError):
+            time.sleep(wait)
+    return fn(*args)
+
+
+def item(data, key, kind):
+    """data の key の項目。書いていなければ空の kind。kind でなければ (null も) TypeError。空とみなすと、壊れた設定に気づけない。"""
+    value = data.get(key, kind())
+    if not isinstance(value, kind):
+        raise TypeError("%s の形が違う" % key)
+    return value
 
 
 def read_settings():
-    with open(settings_path(), encoding="utf-8") as fh:
-        return json.load(fh)
+    return load_if_placed(settings_path(), {})
 
 
-def claude_hooks(event, tool, project_dir=""):
-    """Claude Code の設定から、このイベントで動かす command フックを順に返す。
+# フックを動かさないプラグイン (「プラグイン@マーケットプレイス」の名前)。codex の Stop のフックは Codex を起動するので、
+# Codex の Stop から動かすと入れ子になる。agy・Hermes でも、持ち時間の内に終わらず結果を使えない
+SKIP_PLUGINS = ("codex@openai-codex",)
 
-    1 本は (コマンド, 制限時間, 失敗したら止めるか, matcher に確かに一致したか)。コマンドは、args つきなら引数の並び
+
+def plugin_groups(conf, event):
+    """有効なプラグインのフックの組を (組, プラグインの環境変数) の並びで返す。SKIP_PLUGINS の分は除く。
+
+    プラグインの hooks/hooks.json と、plugin.json の hooks (パス・中身・その並び) を読む。中身を直接書く形は、
+    イベント名の表だけ ({"hooks": …} で包んだ形は、Claude Code 2.1.358 でも動かない)。
+    読めないファイルは、そのファイルだけ飛ばす。plugin.json を読めないプラグインは、全部飛ばす (どちらも 2.1.358 の実測と同じ)。
+    プラグインの一覧を読めないときと、一覧や enabledPlugins の形が違うときは例外。一覧が無ければ、入れたプラグインは無い。
+    """
+    enabled = item(conf, "enabledPlugins", dict)
+    if True not in enabled.values():
+        return []
+    base = os.path.join(os.path.dirname(settings_path()), "plugins")
+
+    def load(path):
+        with open(path, encoding="utf-8-sig") as fh:
+            return json.load(fh)
+
+    installed = item(load_if_placed(os.path.join(base, "installed_plugins.json"), {}), "plugins", dict)
+    out = []
+    for name in enabled:
+        if enabled[name] is not True or name in SKIP_PLUGINS:
+            continue
+        entries = item(installed, name, list)
+        try:
+            for entry in entries:
+                if entry.get("scope") != "user":
+                    continue
+                root = entry["installPath"]
+                env = {"CLAUDE_PLUGIN_ROOT": root,
+                       "CLAUDE_PLUGIN_DATA": os.path.join(base, "data", re.sub(r"[^A-Za-z0-9_-]", "-", name))}
+                manifest = os.path.join(root, ".claude-plugin", "plugin.json")
+                default = os.path.join(root, "hooks", "hooks.json")
+                files, maps, found = [default] if os.path.isfile(default) else [], [], []
+                extra = load(manifest).get("hooks") if os.path.isfile(manifest) else None
+                for x in extra if isinstance(extra, list) else [extra]:
+                    if isinstance(x, str):
+                        path = os.path.normpath(os.path.join(root, x))
+                        if path not in files:
+                            files.append(path)
+                    elif isinstance(x, dict):
+                        maps.append(x)
+                for x in files + maps:      # 1 つを読めなくても、ほかのファイルの止めるフックを落とさない
+                    try:
+                        found += [(g, env) for g in (load(x)["hooks"] if isinstance(x, str) else x).get(event) or []]
+                    except Exception as e:
+                        sys.stderr.write("WARN: プラグイン %s のフックのうち、読めない %s の分は動かさない: %r\n"
+                                         % (name, x if isinstance(x, str) else "plugin.json の中身", e))
+                out += found
+        except Exception as e:
+            sys.stderr.write("WARN: プラグイン %s のフックを読めないので動かさない: %r\n" % (name, e))
+    return out
+
+
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+# 前に付いても、後ろのコマンドを動かすだけの語 (Claude Code の許可の規則が除くものと同じ)。語を空白 1 つでつないだ形と照合する。
+# 外すのは、オプションが無いときだけ。オプションがあれば LAUNCHERS として扱う
+WRAPPERS = re.compile(r"(?:timeout [0-9.]+[smhd]? |(?:time|nohup|nice|command|builtin) )(?!-)")
+# 後ろに書いたコマンドを動かす語。1 行目と 2 行目は、Claude Code 2.1.358 が後ろのコマンドも照合することを確かめた物。
+# 3 行目は、確かめていないが同じ働きの物。どこからがコマンドかは、オプションの決まりを知らないと分からない
+LAUNCHERS = re.compile(r"(?:\S*/)?(?:timeout|time|nice|nohup|stdbuf|builtin|command(?!\s+-[vV]\b)"
+                       r"|env|xargs|exec|sudo|setsid|ionice|chrt|taskset|flock|watch"
+                       r"|doas|runuser|setpriv|prlimit|numactl|chroot|unshare|nsenter|systemd-run|strace|parallel|caffeinate"
+                       r")(?:\s|$)")
+# 値の決まらない所などに置く印。$() のあった所、$VAR の前、引用符の中の空白
+SUBST, VAR, SPACE = "\0", "\1", "\2"
+SIMPLE_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?!$-]|\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?!$-])\})")
+SEPARATOR = re.compile(r"&&|\|\||\|&|;(?!;)|\||&|\n")
+REDIRECT = re.compile(r"&>>?|>>|>\||>&|<&|<>|[<>](?![<>(&|])")
+RESERVED = ("if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function",
+            "!", "[[", "coproc")
+
+
+class Unsure(Exception):
+    """シェルのコマンドを、確実には読み取れない。"""
+
+
+def read_commands(text):
+    """シェルのコマンドを (コマンドの並び, 展開の有無) に読む。確実に読める書き方だけを読み、ほかは全部 Unsure にする。
+
+    コマンドは (語の並び, 終わりの位置)、語は (引用符を除いた文字, 始まりの位置)。$() の中のコマンドも並びに入る。
+
+    読むのは次の物だけ。ここに無い記号や形が 1 つでもあれば Unsure (知らない形を「読めた」にしない):
+      - 引用符の外の文字: 文字と数字、_ - . / : = , + @ % ^ ~ * ? [ ] !、語の途中の #、{} という 2 文字、
+        ASCII でない印字できる文字
+      - '…' と "…"。"…" の中の逆斜線は、後ろが $・逆引用符・改行でないときだけ
+      - $名前、${名前}、$1 や $? など。引用符の外の $(…) (中も同じ決まりで読む)
+      - 区切り: && || ; | |& & 改行。語の始まりの # から行の終わりまでの注釈
+      - 入出力の向け先: > >> < >| >& <& <> &> &>> と、その後ろの 1 語 (コマンドの語には入れない)
+    Unsure になる主な物: 引用符の外の逆斜線、逆引用符、"…" の中の $()、{a,b}、括弧、制御構文、ヒアドキュメント、$((…))、
+    $'…'、名前だけでない ${…}、値に引用符のある代入、閉じていない引用符、$() の直後の #、>&- と <&-、
+    空白・タブ・改行のほかの空白と制御文字。
+    """
+    commands, expands = [], []
+    if any(mark in text for mark in (SUBST, VAR, SPACE)):
+        raise Unsure
+
+    def expansion(i, quoted):
+        """text[i] の $ から読んだ (語に足す文字, 次の位置)。"""
+        m = SIMPLE_VAR.match(text, i)
+        if m:
+            expands.append(True)
+            return VAR + m.group(), m.end()
+        if not quoted and text.startswith("$(", i) and not text.startswith("$((", i):
+            expands.append(True)
+            return SUBST, block(i + 2, ")")
+        if quoted and text[i + 1:i + 2] not in ("(", "{", "["):
+            return "$", i + 1
+        raise Unsure
+
+    def spaces(s):
+        return re.sub(r"\s", SPACE, s)
+
+    def double(i):
+        """二重引用符の中身を text[i] から読んだ (文字, 閉じる引用符の次の位置)。"""
+        out = ""
+        while text[i:i + 1] != '"':
+            c = text[i:i + 1]
+            if c == "\\" and text[i + 1:i + 2] not in ("", "$", "`", "\n"):
+                out += text[i + 1] if text[i + 1] in '"\\' else c + spaces(text[i + 1])
+                i += 2
+            elif c == "$":
+                add, i = expansion(i, True)
+                out += add
+            elif c in ("", "\\", "`"):
+                raise Unsure
+            else:
+                out += spaces(c)
+                i += 1
+        return out, i + 1
+
+    def block(i, end):
+        """text[i] から end (最後までなら空) までのコマンドを commands に足し、次の位置を返す。"""
+        words, word, at, quoted, target = [], None, i, False, False
+
+        def flush():
+            nonlocal word, quoted, target
+            if word is not None and target:
+                target = False          # 向け先は、コマンドの語ではない
+            elif word is not None:
+                if quoted and ASSIGNMENT.match(word) and all(ASSIGNMENT.match(w) for w, _ in words):
+                    raise Unsure        # 値に引用符のある代入。Claude Code 2.1.358 も、条件を見ずに動かす
+                words.append((word, at))
+            word, quoted = None, False
+
+        def finish(i):
+            nonlocal words
+            flush()
+            if target or (words and words[0][0] in RESERVED):
+                raise Unsure
+            if words:
+                commands.append((words, i))
+            words = []
+
+        while True:
+            c = text[i:i + 1]
+            if c == end:
+                finish(i)
+                return i + len(end)
+            to = REDIRECT.match(text, i)
+            sep = SEPARATOR.match(text, i)
+            if to:
+                if word is not None and not quoted and word.isdigit() and c != "&" and not target:
+                    word = None         # 2> の 2 は、語ではなく出力の番号
+                flush()
+                if target or (to.group()[-1] == "&" and text.startswith("-", to.end())):
+                    raise Unsure        # 2>&-x の x は、向け先ではなく次の語になる
+                target, i = True, to.end()
+            elif sep:
+                finish(i)
+                i = sep.end()
+            elif c in (" ", "\t"):
+                flush()
+                i += 1
+            elif c == "#" and word is None:
+                i = text.find("\n", i)
+                i = len(text) if i < 0 else i
+            else:
+                if word is None:
+                    word, at = "", i
+                if c == "'":
+                    close = text.find("'", i + 1)
+                    if close < 0:
+                        raise Unsure
+                    word, quoted, i = word + spaces(text[i + 1:close]), True, close + 1
+                elif c == '"':
+                    add, i = double(i + 1)
+                    word, quoted = word + add, True
+                elif c == "$":
+                    add, i = expansion(i, False)
+                    word += add
+                elif text.startswith("{}", i):
+                    word, i = word + "{}", i + 2
+                elif c == "#" and word.endswith(SUBST):
+                    raise Unsure        # Claude Code 2.1.358 は、条件を見ずに動かす
+                elif c and (c.isalnum() or c in "_-./:=,+@%^~*?[]!#" or (ord(c) > 127 and c.isprintable())):
+                    word, i = word + c, i + 1
+                else:
+                    raise Unsure
+
+    block(0, "")
+    return commands, bool(expands)
+
+
+def if_state(cond, tool, tool_input):
+    """フックの if 条件の結果: "hit" / "miss" / "unknown" (Claude Code が条件を見ずに動かす場合) / None (再現できない形)。
+
+    再現するのは「Bash」「Bash(*)」「Bash()」(全部)、「Bash(先頭*)」(と、同じ意味の「Bash(先頭:*)」)、* の無い
+    「Bash(完全一致)」。決まりは Claude Code の文書 (hooks の How if patterns match Bash commands と permissions) と
+    2.1.358 の実測: 区切りごとのコマンドと $() の中を見る、前の VAR=値 は除く、「先頭 *」は引数の無い形にも一致する、
+    コマンドは書かれたままの形と、引用符・余分な空白・向け先を除いた形の両方で照合する。
+
+    "hit" と "miss" は、コマンドの全体を確実に読み取れたときだけ (読み取れる書き方は read_commands の説明)。次の物は "unknown":
+      - read_commands が Unsure にしたもの
+      - コマンド名に展開・* ? [・引用符の中の空白があるもの、空のもの
+      - コマンド名より長い条件で、$() か $VAR があるもの (「git push*」と「git push $X」のように、展開を含まない所だけで
+        条件に一致すれば "hit")
+      - 条件そのものに $ があり、コマンドに展開があって、書かれたままの文字が一致するもの
+      - 引用符の中の空白を、語の区切りとみなせば一致するもの
+      - sudo・env・xargs など (LAUNCHERS) にオプションが付いているもの、後ろに条件の最初の語か展開があるもの
+    "unknown" のフックは、見逃さないために動かすが、そのフックの「許可」は採らない (claude_hooks の 4 つ目)。
+    """
+    m = re.fullmatch(r"Bash(?:\((.*)\))?", cond, re.S) if isinstance(cond, str) else None
+    if not m:
+        return None
+    if tool != "Bash":
+        return "miss"
+    want = (m.group(1) or "").strip()
+    if want in ("", "*"):
+        return "hit"
+    if "*" in want[:-1] or want.endswith("\\*"):
+        return None
+    prefix = want[:-1] if want.endswith("*") else None
+    if prefix and prefix.endswith(":"):
+        prefix = prefix[:-1] + " "
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str):
+        return "unknown"
+    try:
+        commands, expands = read_commands(command)
+    except (Unsure, RecursionError):
+        return "unknown"
+
+    def matches(text):
+        return (text == want if prefix is None else
+                text.startswith(prefix) or (prefix.endswith(" ") and text == prefix.rstrip()))
+
+    unsure = False
+    for words, end in commands:
+        while True:
+            while words and ASSIGNMENT.match(words[0][0]):
+                words = words[1:]
+            if not words:               # 代入だけ。$() の中のコマンドは、別に並びに入っている
+                break
+            part = " ".join(w for w, _ in words)
+            shown = part.replace(VAR, "")
+            if matches(command[words[0][1]:end].strip()) or matches(shown):
+                # 条件に $ があれば、書かれたままの文字が同じでも、展開した後のコマンドが同じとは限らない
+                return "unknown" if expands and "$" in want else "hit"
+            loose = shown.replace(SPACE, " ").split()
+            unsure = unsure or matches(" ".join(loose))
+            wrapper = WRAPPERS.match(part)
+            if wrapper:
+                words = words[wrapper.group().count(" "):]
+                continue
+            name = words[0][0]
+            if LAUNCHERS.match(part):
+                # どこからがコマンドか分からない。条件の最初の語が後ろのどこかにあるか、展開があれば、一致しうる。
+                # この語に付いたオプションは、値の中にコマンドを書けるもの (env --split-string=…) があるので、
+                # 1 つでもあれば読めたことにしない。後ろの語より後のオプションは、中に条件の最初の語があるときだけ
+                first = ((want if prefix is None else prefix).split() or [""])[0]
+                whole_word = prefix is None or " " in prefix
+                rest = [w for w in loose[1:] if not ASSIGNMENT.match(w)]
+                unsure = unsure or SUBST in part or VAR in part or rest[:1] and rest[0].startswith("-") or any(
+                    w == first if whole_word else w.startswith(first) for w in loose[1:]) or any(
+                    w.startswith("-") and first in w for w in rest)
+            elif not name or name in RESERVED or (name != "[" and re.search(r"[*?\[\0\1\2]", name)):
+                unsure = True
+            break
+    if unsure or (expands and " " in (want if prefix is None else prefix.strip())):
+        return "unknown"
+    return "miss"
+
+
+class Unreadable(Exception):
+    """Claude Code の設定かプラグインの一覧があるのに、読めなかった。"""
+
+
+def hook_groups(event):
+    """Claude Code の設定と有効なプラグインにある、このイベントのフックの組を (組, プラグインの環境変数) の並びで返す。
+
+    設定かプラグインの一覧を、読み直しても (reread) 読めなかったときは、WARN を書く。道具の前 (PreToolUse) では、止めるフックがあったかもしれない
+    ので Unreadable にし、呼び出し側が道具を止める。ほかのイベントでは、読めた分だけを返す。
+    設定ファイルを置いていないのは「読めなかった」に入れない (フックなし)。
+    """
+    def unreadable(what, status):
+        sys.stderr.write("WARN: %sを%s読めなかったので、そのフックを動かせない\n"
+                         % (what, " %s 秒で" % SETTINGS_BUDGET if status == "late" else ""))
+        if event == "PreToolUse":
+            raise Unreadable(what)
+
+    status, conf = within(SETTINGS_BUDGET, reread, read_settings)
+    groups = []
+    if status == "ok":
+        try:
+            if conf.get("disableAllHooks") is True:     # Claude Code でフックを全部止めてあれば、agy でも動かさない
+                return []
+            groups = [(g, {}) for g in item(item(conf, "hooks", dict), event, list)]
+        except Exception:                               # JSON ではあるが、設定の形でない
+            status = "error"
+    if status != "ok":
+        unreadable("Claude Code の設定 (%s) " % settings_path(), status)
+        return []
+    status, found = within(SETTINGS_BUDGET, reread, plugin_groups, conf, event)
+    if status != "ok":
+        unreadable("プラグインの一覧", status)
+    return groups + (found if status == "ok" else [])
+
+
+UNSUPPORTED_IF = set()      # 動かさないと知らせた if 条件 (1 回の呼び出しで同じ文を繰り返さない)
+
+
+def claude_hooks(event, tool, project_dir="", tool_input=None, groups=None, match_until=None):
+    """Claude Code の設定と有効なプラグインから、このイベントで動かす command フックを順に返す。
+
+    1 回の呼び出しで何度も使うときは、groups (hook_groups の結果) と match_until (照合を終える時刻) を渡して共用する。
+
+    1 本は (コマンド, 制限時間, 失敗したら止めるか, 条件に確かに一致したか, プラグインの環境変数)。コマンドは、args つきなら引数の並び
     (シェルを通さない)、無ければシェルに渡す文字列 (Claude Code は macOS と Linux では、
-    shell の指定が無くても "bash" でも sh で動かすので、同じく sh)。最後は onFailure: "block" の指定で、
+    shell の指定が無くても "bash" でも sh で動かすので、同じく sh)。3 つ目は onFailure: "block" の指定で、
     ツール前のフックに限り、起動できない・時間切れ・0 と 2 以外の終了コード・決まりに合わない
     出力を「止める」として扱う。次のフックは動かさない:
-      - if 条件つき: 条件の決まり (シェルの構文を読んだ照合など) を agy 側で同じに再現できず、
-        条件を無視して動かすと関係のない道具まで止めてしまう
+      - if 条件が if_state で再現できる形でないもの: 条件の決まり (ファイルのパスの照合など) を同じに再現できず、
+        条件を無視して動かすと関係のない道具まで止めてしまう。飛ばすときは標準エラーに WARN を書く。
+        道具のイベント以外の if つきは Claude Code でも動かない
       - async: true / asyncRewake: true: 裏で動かすフックで、その場の止める・続行させる判定に使われない
       - shell が bash 以外 (powershell) で args の無いもの: この橋渡しは文字列のコマンドを sh に渡すので、動かせない
     """
-    status, conf = within(SETTINGS_BUDGET, read_settings)
-    if status == "late":
-        sys.stderr.write("WARN: Claude Code の設定を %s 秒で読めなかったので、フックを動かさずに答える: %s\n"
-                         % (SETTINGS_BUDGET, settings_path()))
-    if status != "ok":
-        return []
-    try:
-        if conf.get("disableAllHooks") is True:     # Claude Code でフックを全部止めてあれば、agy でも動かさない
-            return []
-        groups = (conf.get("hooks") or {}).get(event) or []
-    except Exception:
-        return []
+    groups = hook_groups(event) if groups is None else groups
     skip, out = skip_pattern(), []
     # 正規表現の matcher の照合ぜんぶに使う時間の上限 (フックを動かす時間を残す)
-    match_until = time.monotonic() + MATCH_TOTAL
-    for g in groups:
+    match_until = time.monotonic() + MATCH_TOTAL if match_until is None else match_until
+    for g, env in groups:
         if not isinstance(g, dict):
             continue
         matcher = g.get("matcher")
         if matcher is not None and not isinstance(matcher, str):
             sys.stderr.write("WARN: matcher が文字列でないフックの組は動かさない: %r\n" % (matcher,))
             continue
-        state = matcher_state(matcher, tool, match_until) if event == "PreToolUse" else "hit"
+        state = matcher_state(matcher, tool, match_until) if event in TOOL_EVENTS else "hit"
         if state == "miss":
             continue
         handlers = g.get("hooks")
@@ -548,17 +968,28 @@ def claude_hooks(event, tool, project_dir=""):
             words = [cmd] + [str(a) for a in h["args"]] if isinstance(h.get("args"), list) else [cmd]
             if skipped(skip, words, match_until):
                 continue
-            if h.get("if") or h.get("async") is True or h.get("asyncRewake") is True:
+            if h.get("async") is True or h.get("asyncRewake") is True:
                 continue
+            cond = "hit"
+            if h.get("if"):
+                cond = if_state(h["if"], tool, tool_input) if event in TOOL_EVENTS else "miss"
+                if cond is None and str(h["if"]) not in UNSUPPORTED_IF:
+                    UNSUPPORTED_IF.add(str(h["if"]))
+                    sys.stderr.write("WARN: if 条件を Claude Code と同じに判定できないので、このフックは動かさない: %s\n"
+                                     % (h["if"],))
+                if cond in (None, "miss"):
+                    continue
             if not isinstance(h.get("args"), list) and h.get("shell") not in (None, "bash"):
                 continue
             args = h.get("args")
             if isinstance(args, list):
-                cmd = [expand_project_dir(str(a), project_dir) for a in [cmd] + args]
+                # シェルに渡す文字列は置き換えない。シェルが環境変数として読む (Claude Code 2.1.358 も同じ)。置き換えると、
+                # パスの中の $ や引用符をシェルが読んでしまう
+                cmd = [expand_project_dir(str(a), project_dir, env) for a in [cmd] + args]
             timeout = h.get("timeout")
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
                 timeout = DEFAULT_TIMEOUT       # 数でない・0 以下の指定は既定の制限時間にする
-            out.append((cmd, timeout, h.get("onFailure") == "block", state == "hit"))
+            out.append((cmd, timeout, h.get("onFailure") == "block", state == cond == "hit", env))
     return out
 
 
@@ -666,7 +1097,7 @@ os._exit(rc if rc >= 0 else 128 - rc)
 """
 
 
-def run_hook(cmd, timeout, payload, cwd, project_dir="", deadline=None):
+def run_hook(cmd, timeout, payload, cwd, project_dir="", deadline=None, plugin_env=None):
     """フックを 1 本動かし、(終了コード, 標準出力, 標準エラー) を返す。動かせなければ None。
 
     deadline (time.monotonic の値) があれば、起動にかかった時間も含めてそこまでに打ち切る。
@@ -683,6 +1114,7 @@ def run_hook(cmd, timeout, payload, cwd, project_dir="", deadline=None):
     env.pop("CLAUDE_PROJECT_DIR", None)
     if project_dir:
         env["CLAUDE_PROJECT_DIR"] = project_dir
+    env.update(plugin_env or {})
     if deadline <= time.monotonic():        # 起動の直前にもう一度。期限を過ぎてから新しく起こさない
         return None
     try:
@@ -950,14 +1382,14 @@ def run_all(hooks, deadline, payload, cwd, project_dir, block_on_failure=False):
         return []
     def one(h):
         try:
-            r = run_hook(h[0], h[1], payload, cwd, project_dir, deadline)
+            r = run_hook(h[0], h[1], payload, cwd, project_dir, deadline, *h[4:5])
         except Exception:               # 1 本の失敗で、ほかのフックの判定を失わない
             r = None
         try:
             # 終了時 (Stop) に Python がスクリプトを開けずに返した終了コード 2 は、フックの判定ではなく起動の失敗。
             # 動かせなかったものとして無視する。ツール前は Claude Code と同じく、止める判定のまま残す
             if (not block_on_failure and r is not None and r[0] == 2 and not r[1].strip()
-                    and launch_target_missing(h[0], r[2], cwd, project_dir)):
+                    and launch_target_missing(h[0], r[2], cwd, project_dir, *h[4:5])):
                 sys.stderr.write("WARN: フックのスクリプトを開けず、起動できなかった: %s\n" % r[2].strip())
                 r = None
         except Exception:
@@ -1059,7 +1491,7 @@ PYTHON_CANT_OPEN = re.compile(r"can't open file (['\"])(.+)\1: \[Errno (?:2|13)\
 FS_BUDGET = 3        # ファイルの有無やリンク先を調べるのに使える時間 (秒)
 
 
-def launch_target_missing(cmd, err, cwd="", project_dir=""):
+def launch_target_missing(cmd, err, cwd="", project_dir="", plugin_env=None):
     """フックの起動対象のスクリプトが無くて、起動そのものができなかったか。
 
     終了コード 2 で起動の失敗を知らせるのは Python (スクリプトを開けないとき)。標準エラーが
@@ -1074,7 +1506,7 @@ def launch_target_missing(cmd, err, cwd="", project_dir=""):
     shown = os.path.normpath(m.group(2) if os.path.isabs(m.group(2)) else os.path.join(base, m.group(2)))
     # 起動のときに開けなかった、という診断そのものが証拠 (後からファイルの有無を見直さない)。
     # cwd がリンクのとき、Python は移った先の実際のフォルダを基準に診断を書くので、そちらも基準にする
-    status, candidates = within(FS_BUDGET, launch_candidates, cmd, base, project_dir)   # cd -P はリンクをたどる
+    status, candidates = within(FS_BUDGET, launch_candidates, cmd, base, project_dir, plugin_env)   # cd -P はリンクをたどる
     if status != "ok":
         return False
     if shown in candidates:
@@ -1090,7 +1522,7 @@ def launch_target_missing(cmd, err, cwd="", project_dir=""):
     return status == "ok" and bool(hit)
 
 
-def launch_candidates(cmd, base, project_dir=""):
+def launch_candidates(cmd, base, project_dir="", plugin_env=None):
     """コマンドが Python に渡すスクリプトのうち、「開けなければ、その終了コードが全体の終了コードになる」
     ものの絶対パスの一覧 (診断のパスと、そのまま比べる)。
 
@@ -1144,7 +1576,11 @@ def launch_candidates(cmd, base, project_dir=""):
         commands[-1] = (commands[-1][0], "")
     if any(op not in ("&&", ";", "") for _, op in commands):
         return []                           # 単純な順番の実行ではない (パイプ、リダイレクト、括弧など)
-    expand = lambda x: os.path.expanduser(os.path.expandvars(expand_project_dir(x, project_dir) if project_dir else x))
+    # フックに渡したのと同じ変数で、1 回だけ展開する (値の中の $ は、シェルと同じく展開し直さない)
+    values = dict(os.environ, **({"CLAUDE_PROJECT_DIR": project_dir} if project_dir else {}), **(plugin_env or {}))
+    expand = lambda x: os.path.expanduser(re.sub(
+        r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})",
+        lambda m: values.get(m.group(1) or m.group(2), m.group()), x))
     # 診断と終了コードが同じ起動から来たと言えるのは、Python のコマンドが 1 つだけで、その前が cd だけのとき
     pythons = 0
     found, bases = [], [base]
@@ -1235,8 +1671,35 @@ def stop_decision(rc, out, err):
     return ""
 
 
+def prompt_decision(results):
+    """発言時のフックの結果を (止める理由の並び, 足す文の並び) にする。
+
+    スクリプトが無くて起動できなかったフックは None で来る。発言を止めると、ファイルが 1 つ消えただけで
+    会話が全部できなくなるので、止めない。
+    """
+    blocks, texts = [], []
+    for r in results:
+        if r is None:
+            continue
+        rc, out, err = r
+        d = structured(out, "UserPromptSubmit")
+        if d.get("decision") == "block" or d.get("continue") is False:
+            blocks.append(as_text(d.get("reason") or d.get("stopReason")) or "（フックが理由なしで止めた）")
+        elif rc == 2:
+            blocks.append(err.strip() or "（フックが終了コード 2 で止めた。理由は出力されていない）")
+        elif rc == 0:
+            hso = d.get("hookSpecificOutput")
+            if isinstance(hso, dict) and isinstance(hso.get("additionalContext"), str):
+                texts.append(hso["additionalContext"])
+            elif not d and not re.fullmatch(r"\s*(?:\{\s*\})?\s*", out) and output_is_valid(out, "UserPromptSubmit"):
+                # Claude Code と同じく、JSON でない標準出力も文として足す。2.1.358 の実測: 閉じていない「{…」と、
+                # JSON が並ぶ複数行のログは文になる。「{…}」と閉じていて JSON として読めない物は、文にもならない
+                texts.append(out.strip())
+    return blocks, [t for t in texts if t.strip()]
+
+
 TRANSCRIPT_BUDGET = 20   # 会話の記録を読んで写すのに使える時間 (秒)。超えたら記録なしでフックを動かす
-SETTINGS_BUDGET = 10     # Claude Code の設定を読むのに使える時間 (秒)。超えたらフックなしとして答える
+SETTINGS_BUDGET = 10     # Claude Code の設定を読むのに使える時間 (秒)。超えたら読めなかったものとして扱う
 
 
 def project_dir_of(agy):
@@ -1251,6 +1714,10 @@ def handle(agy):
     event = agy.get("hookEventName")
     if event not in EVENTS:
         return {"decision": "allow"}
+    if event == "PreInvocation" and agy.get("invocationNum", 0) != 0:
+        return {}           # 発言の直後の 1 回目だけ (0 の項目が省かれていても 1 回目とみなす)
+    if event == "PreInvocation" and agy.get("parentConversationId"):
+        return {}           # 親の会話が起こした子。依頼文は利用者の発言ではない (項目名は agy 1.6.4 の本体の定義)
     made = []
     try:
         return handle_event(agy, event, made)
@@ -1282,9 +1749,15 @@ def handle_event(agy, event, made):
         tool, tool_input = convert_tool(call.get("name", ""), call.get("args"), cwd)
     elif agy.get("terminationReason") in NO_GATE_REASONS:
         return {"decision": "allow"}
-    hooks = claude_hooks(event, tool, project_dir)
-    if not hooks:                   # 動かすフックが無ければ、会話の記録も写さない
-        return {"decision": "allow"}
+    try:
+        hooks = claude_hooks(EVENTS[event], tool, project_dir, tool_input)
+    except Exception as e:          # 止めるフックがあったかもしれないので、道具の前なら止める
+        sys.stderr.write("WARN: 動かすフックを選べなかった: %r\n" % (e,))
+        if event == "PreToolUse":
+            return {"decision": "deny", "reason": UNSELECTED}
+        hooks = []
+    if not hooks:                  # 動かすフックが無ければ、会話の記録も写さない
+        return {} if event == "PreInvocation" else {"decision": "allow"}
     if (event == "PreToolUse" and call.get("name") in ("write_file", "edit_file", "read_file")
             and isinstance(call.get("args"), dict)):
         status, ambiguous = within(FS_BUDGET, path_is_ambiguous, call["args"].get("Path"), cwd,
@@ -1303,7 +1776,15 @@ def handle_event(agy, event, made):
         sys.stderr.write("WARN: 会話の記録を %s 秒で写せなかったので、記録なしでフックを動かす\n" % TRANSCRIPT_BUDGET)
     tpath, entries = got if status == "ok" else ("", [])
     payload = {"session_id": sid, "transcript_path": tpath, "cwd": cwd,
-               "hook_event_name": event, "permission_mode": "default"}
+               "hook_event_name": EVENTS[event], "permission_mode": "default"}
+
+    if event == "PreInvocation":
+        payload["prompt"] = as_text(agy.get("lastUserInput"))
+        stops, texts = prompt_decision(run_all(hooks, deadline, payload, cwd, project_dir))
+        if stops:
+            return {"injectSteps": [{"errorMessage": {"userMessage": "\n\n".join(stops)}}],
+                    "terminationBehavior": "terminate"}
+        return {"injectSteps": [{"systemMessage": {"systemMessage": t}} for t in texts]} if texts else {}
 
     if event == "PreToolUse":
         # agy 1.5.25 の run_command の引数に作業フォルダは無い (文書と実機の記録)。
@@ -1389,14 +1870,15 @@ HOOK_NAME = "claude-code-hooks"
 
 
 def bridge_entry(script):
-    """agy の hooks.json に置く、この橋渡しの項目 (PreToolUse は全部の道具、Stop)。"""
+    """agy の hooks.json に置く、この橋渡しの項目 (PreToolUse は全部の道具、PreInvocation、Stop)。"""
     def handler():
         # いまこの登録を動かしている Python (動くことが分かっているもの) を、絶対パスで書く。
         # agy の PATH に、同じ python3 があるとは限らない
         python = sys.executable if sys.executable and os.path.isabs(sys.executable) else "python3"
         return {"type": "command", "command": shlex.quote(python) + " " + shlex.quote(str(script)),
                 "timeout": HOOK_TIMEOUT}
-    return {"PreToolUse": [{"matcher": "*", "hooks": [handler()]}], "Stop": [handler()]}
+    return {"PreToolUse": [{"matcher": "*", "hooks": [handler()]}], "PreInvocation": [handler()],
+            "Stop": [handler()]}
 
 
 def register(agy_config_dir=None, script=None):
@@ -1517,9 +1999,13 @@ def main():
     try:
         # 端末の文字コードの設定に左右されないよう、入力はバイト列のまま JSON として読む (UTF-8)
         agy = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-        result = handle(agy if isinstance(agy, dict) else {})
+        agy = agy if isinstance(agy, dict) else {}
     except Exception:
-        result = {"decision": "allow"}
+        agy = {}
+    try:
+        result = handle(agy)
+    except Exception:           # PreInvocation の答えは、決まりに無い項目があると全部捨てられる
+        result = {} if agy.get("hookEventName") == "PreInvocation" else {"decision": "allow"}
     # 標準出力の文字コードに左右されないよう、ASCII だけの JSON で返す
     try:
         text = json.dumps(result, allow_nan=False)

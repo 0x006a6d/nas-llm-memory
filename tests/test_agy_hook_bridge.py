@@ -89,6 +89,14 @@ class AgyHookBridgeTest(unittest.TestCase):
         d.update(extra)
         return d
 
+    def test_failed_selection_stops_the_tool_only(self):
+        """動かすフックを選ぶ処理が失敗したら、道具の前だけ止める。発言と会話の終わりは止めない。"""
+        prompt = {"hookEventName": "PreInvocation", "conversationId": "c", "cwd": str(self.tmp), "invocationNum": 0}
+        with mock.patch.object(self.bridge, "claude_hooks", side_effect=TypeError), mock.patch("sys.stderr"):
+            self.assertEqual(self.bridge.handle(self.pre()), {"decision": "deny", "reason": self.bridge.UNSELECTED})
+            self.assertEqual(self.bridge.handle(self.stop()), {"decision": "allow"})
+            self.assertEqual(self.bridge.handle(prompt), {})
+
     def test_tools_are_renamed_to_claude_names(self):
         b = self.bridge
         self.assertEqual(b.convert_tool("run_command", {"CommandLine": "ls"}), ("Bash", {"command": "ls"}))
@@ -158,6 +166,12 @@ class AgyHookBridgeTest(unittest.TestCase):
         self.assertEqual(ex("$CLAUDE_PROJECT_DIR/x", "/work"), "/work/x")
         self.assertEqual(ex("$CLAUDE_PROJECT_DIR_SUFFIX", "/work"), "$CLAUDE_PROJECT_DIR_SUFFIX")
         self.assertEqual(ex("${CLAUDE_PROJECT_DIR}", "/w/$CLAUDE_PROJECT_DIR"), "/w/$CLAUDE_PROJECT_DIR")
+        # プラグインの変数も同じ 1 回で置き換え、入れた値の中の ${名前} はそのまま残す
+        env = {"CLAUDE_PLUGIN_ROOT": "/p/${CLAUDE_PLUGIN_DATA}", "CLAUDE_PLUGIN_DATA": "/d/${CLAUDE_PROJECT_DIR}"}
+        self.assertEqual(ex("${CLAUDE_PLUGIN_ROOT}|${CLAUDE_PLUGIN_DATA}|${CLAUDE_PROJECT_DIR}|${HOME}|$CLAUDE_PLUGIN_ROOT",
+                            "/w/${CLAUDE_PLUGIN_ROOT}", env),
+                         "/p/${CLAUDE_PLUGIN_DATA}|/d/${CLAUDE_PROJECT_DIR}|/w/${CLAUDE_PLUGIN_ROOT}|${HOME}"
+                         "|$CLAUDE_PLUGIN_ROOT")
 
     def test_register_reports_skipped_when_it_cannot_write(self):
         cfg = self.tmp / "config"
@@ -795,7 +809,8 @@ class AgyHookBridgeTest(unittest.TestCase):
         with mock.patch.object(self.bridge, "read_settings", lambda: release.wait(30) and {}), \
                 mock.patch("sys.stderr", err):
             started = time.monotonic()
-            self.assertEqual(self.bridge.handle(self.pre()), {"decision": "allow"})
+            self.assertEqual(self.bridge.handle(self.pre()), {"decision": "deny", "reason": self.bridge.UNSELECTED})
+            self.assertEqual(self.bridge.handle(self.stop()), {"decision": "allow"})
             self.assertLess(time.monotonic() - started, 10)
         self.assertIn("設定", err.getvalue())
 
@@ -932,6 +947,7 @@ class AgyHookBridgeTest(unittest.TestCase):
         with mock.patch.object(sender, "CONFIG", self.tmp / "no-config.json"), \
                 mock.patch.object(sender, "agents_sync", None), \
                 mock.patch.object(sender, "register_hermes_bridge"), \
+                mock.patch.object(sender, "convert_agent_settings"), \
                 mock.patch.object(used_by_sender, "register_within",
                                   lambda wait: calls.append(wait) or (_ for _ in ()).throw(OSError("失敗"))):
             self.assertIsNone(sender.main())

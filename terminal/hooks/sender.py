@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import sqlite3
 import ssl
@@ -1009,10 +1010,31 @@ def register_hermes_bridge(wait=10):
         return "skipped"
 
 
+def convert_agent_settings(timeout=300):
+    """Claude Code の設定を Codex・agy・Hermes へ配る。失敗しても送信は続ける。
+
+    時間切れでは、変換が起こした hermes なども一緒に終わらせる。残すと、次の変換の後に古い設定を書き戻しうる。
+    """
+    try:
+        with subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "agent_convert.py"), "--quiet"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                              start_new_session=True) as p:
+            try:
+                sys.stderr.write(p.communicate(timeout=timeout)[1])
+            except BaseException:
+                # 変換をまだ回収していないので、番号がほかのプログラムに使い回されていることは無い
+                if p.returncode is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                raise
+    except Exception as e:
+        sys.stderr.write(f"WARN: 設定の変換を動かせなかった: {e!r}\n")
+
+
 def main():
     # この端末だけで済む登録。送信の設定や証明書が揃っていなくても行う
     register_agy_bridge()
     register_hermes_bridge()
+    convert_agent_settings()
     if not CONFIG.exists():
         return
     cfg = json.loads(CONFIG.read_text())

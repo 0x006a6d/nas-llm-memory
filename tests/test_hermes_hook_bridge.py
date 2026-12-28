@@ -3,6 +3,7 @@
 一時フォルダに設定・フック・Hermes の会話 DB を置き、Hermes の形の入力を渡して返り値を見る。
 実行: python3 -m unittest discover tests
 """
+import io
 import json
 import os
 import shlex
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -81,6 +83,41 @@ class HermesHookBridgeTest(unittest.TestCase):
         self.assertEqual(self.run_bridge("pre_tool_call", "terminal", {"command": "ls"}),
                          {"action": "block", "message": "だめ"})
         self.assertEqual(self.calls()[0]["tool_input"], {"command": "ls"})
+
+    def test_failed_selection_stops_the_tool_only(self):
+        """動かすフックを選ぶ処理が失敗したら、道具の前だけ止める。発言と会話の終わりは止めない。"""
+        def call(event):
+            return bridge.handle({"hook_event_name": event, "tool_name": "terminal", "tool_input": {"command": "ls"},
+                                  "session_id": "s1", "cwd": "/", "extra": {}})
+        blocked = {"action": "block", "message": bridge.base.UNSELECTED}
+        hooks = [("exit 0", 5, False, True, {})]
+        env = {"HERMES_HOME": str(self.home), "AGY_BRIDGE_SETTINGS": str(self.settings), "HOME": str(self.tmp)}
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stderr"):
+            with mock.patch.object(bridge.base, "claude_hooks", side_effect=TypeError):
+                self.assertEqual([call(e) for e in ("pre_tool_call", "pre_llm_call", "pre_verify")], [blocked, {}, {}])
+            # 会話を始めた場所で選び直すときの失敗と、選ぶ処理のスレッドを起こせないとき
+            with mock.patch.object(bridge.base, "claude_hooks", side_effect=[{"Bash": hooks}, TypeError]) as again:
+                self.assertEqual(call("pre_tool_call"), blocked)
+                self.assertEqual(again.call_count, 2)
+            with mock.patch.object(bridge.base, "within", return_value=("error", None)):
+                self.assertEqual([call(e) for e in ("pre_tool_call", "pre_verify")], [blocked, {}])
+            # 選び終えた後の失敗は、選べなかったことにしない
+            with mock.patch.object(bridge.base, "claude_hooks", return_value=hooks), \
+                    mock.patch.object(bridge, "convert_rows", side_effect=TypeError):
+                self.assertEqual(call("pre_tool_call"), {})
+
+    def test_settings_are_read_once_per_call(self):
+        """道具の名前が複数でも、会話を始めた場所で選び直しても、設定を読むのは 1 回。"""
+        self.hook("sys.exit(0)")
+        patch = "*** Begin Patch\n*** Update File: a.py\n*** Add File: b.py\n+x\n*** End Patch"
+        env = {"HERMES_HOME": str(self.home), "AGY_BRIDGE_SETTINGS": str(self.settings), "HOME": str(self.tmp)}
+        real = bridge.base.claude_hooks
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stderr"), \
+                mock.patch.object(bridge.base, "read_settings", wraps=bridge.base.read_settings) as read, \
+                mock.patch.object(bridge.base, "claude_hooks", side_effect=real) as chosen:
+            self.assertEqual(bridge.handle({"hook_event_name": "pre_tool_call", "tool_name": "patch", "cwd": "/",
+                                            "tool_input": {"patch": patch}, "session_id": "s1", "extra": {}}), {})
+        self.assertEqual((read.call_count, chosen.call_count), (1, 4))      # Edit と Write を、2 つの場所で
 
     def test_matcher_uses_claude_names(self):
         self.hook("sys.exit(2)", matcher="Edit|Write")
@@ -419,6 +456,7 @@ class HermesHookBridgeTest(unittest.TestCase):
         cfg.write_text("")
         exe = self.tmp / "hermes-bin"
         exe.write_text("#!%s\nimport json, os, sys\ns, c = %r, os.environ['HERMES_HOME'] + '/config.yaml'\n"
+                       "assert sys.argv[1:3] == ['--profile', 'default']; del sys.argv[1:3]\n"
                        "d = json.load(open(s))\nif sys.argv[2] == 'get': print(json.dumps(d)); sys.exit()\n"
                        "k = sys.argv[3].split('.')[1:]\n"
                        "if len(k) == 3: d[k[0]][int(k[1])][k[2]] = sys.argv[4]\n"
@@ -461,6 +499,40 @@ class HermesHookBridgeTest(unittest.TestCase):
             self.assertEqual(bridge.register("/b/bridge.py"), "revoked")
             self.assertEqual(cfg.read_text(), "")
 
+    def test_masked_values_are_not_written_back(self):
+        """鍵らしい名前の値があるフックの後ろに橋渡しを足しても、値は元のまま。値はエラー文にも出さない。"""
+        secret, store, exe = "dummy-secret-0123456789", self.tmp / "hooks.json", self.tmp / "hermes-bin"
+        mine = {"command": "x", "api_key": secret}
+        (self.home / "config.yaml").write_text("")
+        fake = ("#!%s\nimport json, sys\ns = %r\ndel sys.argv[1:3]\nd = json.load(open(s))\nif sys.argv[2] == 'get':\n"
+                "    if '--raw' not in sys.argv: d['pre_tool_call'][0]['api_key'] = 'dumm...6789'\n"
+                "    print(json.dumps(d)); sys.exit()\n"
+                "d[sys.argv[3].split('.')[1]] = json.loads(sys.argv[4])\njson.dump(d, open(s, 'w'))\n"
+                % (sys.executable, str(store)))
+        loud = "import sys\nprint(sys.argv, %r); print(sys.argv, %r, file=sys.stderr)\n" % (secret, secret)
+        timeout = subprocess.TimeoutExpired(["hermes", secret], 60, secret)
+        with mock.patch.dict(os.environ, HERMES_HOME=str(self.home)), \
+                mock.patch.object(bridge, "hermes_binary", lambda: str(exe)):
+            for body, error in ((fake.replace("d = json.load", loud + "sys.exit(1)\nd = json.load"), None),
+                                (fake.replace("d = json.load", loud + "sys.exit(0)\nd = json.load"), None),
+                                (fake.replace("d[sys", loud + "sys.exit(1)\nd[sys"), None), (fake, timeout)):
+                store.write_text(json.dumps({"pre_tool_call": [mine]}))
+                exe.write_text(body)
+                exe.chmod(0o755)
+                run = mock.patch.object(bridge, "run_hermes", side_effect=error) if error else mock.patch("sys.stdin")
+                with run, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    try:
+                        self.assertEqual(bridge.register("/a/bridge.py", force=True), "skipped")
+                        text = err.getvalue()
+                    except RuntimeError:
+                        text = err.getvalue() + traceback.format_exc()
+                self.assertTrue(text)
+                self.assertNotIn(secret, text)
+            store.write_text(json.dumps({"pre_tool_call": [mine]}))
+            self.assertEqual(bridge.register("/a/bridge.py", force=True), "written")
+        got = json.loads(store.read_text())["pre_tool_call"]
+        self.assertEqual((got[0], len(got)), (mine, 2))
+
     def test_hooks_with_variables_are_not_rewritten(self):
         cfg = self.home / "config.yaml"
         cfg.write_text("hooks:\n  pre_tool_call:\n  - command: x ${SECRET}\n  pre_verify:\n  - command: y bridge.py\n")
@@ -485,6 +557,14 @@ class HermesHookBridgeTest(unittest.TestCase):
             self.assertEqual(bridge.hermes_home(for_command=True), work)
             os.environ["HERMES_HOME"] = work
             self.assertEqual(bridge.hermes_home(for_command=True), work)
+
+    def test_command_is_pinned_to_the_chosen_home(self):
+        """プロファイルのフォルダでなければ、hermes が選ばれているプロファイルへ移らないよう、既定を名指しする。"""
+        for home, flag in (("/h/.hermes", ["--profile", "default"]), ("/h/.hermes/profiles/work", [])):
+            with mock.patch.object(bridge.subprocess, "run") as run:
+                bridge.run_hermes("hermes", home, "config", "get", "x")
+            self.assertEqual(run.call_args[0][0], ["hermes"] + flag + ["config", "get", "x"])
+            self.assertEqual(run.call_args[1]["env"]["HERMES_HOME"], home)
 
     def test_broken_input_does_not_block(self):
         p = subprocess.run([sys.executable, str(BRIDGE)], input="{", capture_output=True, text=True, timeout=60)

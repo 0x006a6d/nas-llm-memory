@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Hermes Agent の shell hooks から、Claude Code 用のフックをそのまま動かす橋渡し。
 
-agy 用 (agy_hook_bridge.py) と同じ考え方で、Claude Code の設定 (~/.claude/settings.json) の hooks を
-毎回読み、同じイベントに登録されているフックを Claude Code と同じ入力で動かして、結果を Hermes の
+agy 用 (agy_hook_bridge.py) と同じ考え方で、Claude Code の設定 (~/.claude/settings.json) と
+有効なプラグインの hooks を毎回読み、同じイベントに登録されているフックを Claude Code と同じ入力で動かして、結果を Hermes の
 書式に直して返す。設定の読み取り・matcher の照合・フックの起動と打ち切りは agy 用の部品を使う。
 
 イベントの対応 (Hermes v1.0.8 の文書とソース):
@@ -25,6 +25,7 @@ agy 用 (agy_hook_bridge.py) と同じ考え方で、Claude Code の設定 (~/.c
   - 会話の途中で画面から作業フォルダを移した後、cd した番を取り消した後、execute_code の中の chdir の後、
     process_manage で入力を送る先のシェルの場所 (記録から追えない)
   - 選ばれていないプロファイル (登録するのは、hermes コマンドがいま使うプロファイルだけ)
+  - PreToolUse の additionalContext (Hermes の pre_tool_call が受け取る答えは block・modify・approve だけ)
   - PostToolUse (Hermes の post_tool_call は返り値を使わない) と SessionStart・SessionEnd
 
 作業フォルダ: Hermes は cd した先を次の呼び出しへ持ち越すが、フックには起動した場所しか渡さない。場所が
@@ -37,7 +38,8 @@ cd がまだ終わっていない、cd の結果が長くて別のファイル�
 hermes config set で hooks の項目を足し、承認の一覧 (shell-hooks-allowlist.json) に同じコマンドを載せる。
 一度登録した後に利用者が承認 (hermes hooks revoke) か設定の項目を消したら、自動では戻さない。
 手動は python3 hermes_hook_bridge.py --register (取り消した後でも登録し直す)。
-橋渡し自身が失敗したときは止めない (Hermes の shell hooks の既定と同じ fail-open)。ただし、このファイル自体が無いと
+橋渡し自身が失敗したときは止めない (Hermes の shell hooks の既定と同じ fail-open)。ただし、動かすフックを選び終える前の
+失敗では、止めるフックがあったかもしれないので、道具を止める。また、このファイル自体が無いと
 Python が終了コード 2 で終わり、Hermes は道具を止める。止めた理由に、開けなかったパスが出る。
 """
 import hashlib
@@ -45,7 +47,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -466,27 +467,35 @@ def handle(data):
     event = EVENTS.get(data.get("hook_event_name"))
     if not event:
         return {}
-    made = []
+    made, selected = [], threading.Event()
     try:
         # 設定や記録の置き場が遅くても、Hermes が待つのをやめる前に答える
-        status, got = base.within(HOOK_TIMEOUT - base.CLEANUP_BUDGET - 1, handle_event, data, event, made)
+        status, got = base.within(HOOK_TIMEOUT - base.CLEANUP_BUDGET - 1, handle_event, data, event, made, selected)
         if status == "late" and event == "PreToolUse":
             return {"action": "block", "message": LATE}
+        if status == "error" and not selected.is_set():     # スレッドを起こせなかったときも含む
+            sys.stderr.write("WARN: 動かすフックを選べなかった\n")
+            if event == "PreToolUse":       # 止めるフックがあったかもしれない
+                return {"action": "block", "message": base.UNSELECTED}
         return got or {}
     finally:
         base.within(base.CLEANUP_BUDGET, base.remove_copies, list(made))
 
 
-def handle_event(data, event, made):
+def handle_event(data, event, made, selected):
+    """selected は、動かすフックを選び終えたら立てる。立つ前の失敗では、handle が道具を止める。"""
     deadline = time.monotonic() + HOOK_TIMEOUT - DEADLINE_MARGIN
     extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
     project = data.get("cwd") or ""
     sid = data.get("session_id") or ""
     name = data.get("tool_name") or ""
     args = normalize(name, clean(data["tool_input"])) if isinstance(data.get("tool_input"), dict) else {}
-    # 動かすフックは道具の名前だけで決まる。無ければ記録も読まない
-    tools = {t for t, _ in tool_calls_of(name, args)} if event == "PreToolUse" else {""}
-    hooks = {t: base.claude_hooks(event, t, project) for t in tools}
+    # 動かすフックは道具の名前と Bash のコマンドで決まる。無ければ記録も読まない
+    # (Bash になる呼び出しは 1 回に 1 つなので、道具の名前ごとの入力で足りる)
+    tools = dict(tool_calls_of(name, args)) if event == "PreToolUse" else {"": {}}
+    groups = base.hook_groups(event)        # 設定を読むのは、1 回の呼び出しで 1 回だけ
+    hooks = {t: base.claude_hooks(event, t, project, i, groups) for t, i in tools.items()}
+    selected.set()
     if not any(hooks.values()):
         return {}
     # 記録を読めないときも場所は不明とする。推測した場所でフックに通すと、別のファイルを調べたことになる
@@ -500,9 +509,11 @@ def handle_event(data, event, made):
             sys.stderr.write("WARN: Hermes の会話の記録を読めない (%s)\n" % status)
     if delegated and event != "PreToolUse":
         return {}       # 依頼は利用者の発言ではなく、子の終わりは会話の終わりではない (Claude Code では SubagentStop)
-    if start and start != project:      # フックの引数の $CLAUDE_PROJECT_DIR を、会話を始めた場所で読み直す
+    if start and start != project:      # フックの引数の $CLAUDE_PROJECT_DIR を、会話を始めた場所で決め直す
         project = start
-        hooks = {t: base.claude_hooks(event, t, project) for t in tools}
+        selected.clear()
+        hooks = {t: base.claude_hooks(event, t, project, i, groups) for t, i in tools.items()}
+        selected.set()
     entries, cwd = convert_rows(rows, start, hermes_started(), extra.get("tool_call_id") or "", delegated)
     final = clean(extra.get("final_response")) if event == "Stop" else ""
     if isinstance(final, str) and final and base.last_assistant_text(entries) != final:
@@ -516,7 +527,7 @@ def handle_event(data, event, made):
             workdir = os.path.expanduser(args["workdir"])
             cwd = workdir if os.path.isabs(workdir) else cwd and base.absolute(workdir, cwd)
         plain = PLAIN_CD.fullmatch(moving(name, args) or "")
-        if cwd is None and not plain and (name in ("terminal", "execute_code") or tools == {"Bash"}
+        if cwd is None and not plain and (name in ("terminal", "execute_code") or set(tools) == {"Bash"}
                                           or any(not os.path.isabs(os.path.expanduser(p)) for p in paths)):
             return {"action": "block", "message": UNKNOWN_CWD if readable else UNREADABLE}
         # 全部のパスを、まとめて 1 つの持ち時間の内に確かめる
@@ -597,27 +608,9 @@ def pre_tool(jobs, hooks, payload, extra, run_dir, project, deadline, rule=None)
 
 
 def prompt_result(results):
-    # スクリプトが無くて起動できなかったフックは None で来る。発言を止めると、ファイルが 1 つ消えただけで
-    # 会話が全部できなくなるので、止めない
-    blocks, texts = [], []
-    for r in results:
-        if r is None:
-            continue
-        rc, out, err = r
-        d = base.structured(out, "UserPromptSubmit")
-        if d.get("decision") == "block" or d.get("continue") is False:
-            blocks.append(base.as_text(d.get("reason") or d.get("stopReason")) or "（フックが理由なしで止めた）")
-        elif rc == 2:
-            blocks.append(err.strip() or "（フックが終了コード 2 で止めた。理由は出力されていない）")
-        elif rc == 0:
-            hso = d.get("hookSpecificOutput")
-            if isinstance(hso, dict) and isinstance(hso.get("additionalContext"), str):
-                texts.append(hso["additionalContext"])
-            elif not d and out.strip() and not out.strip().startswith("{"):
-                texts.append(out.strip())       # Claude Code と同じく、JSON でない標準出力も文として足す
+    blocks, texts = base.prompt_decision(results)
     if blocks:
         return {"action": "block", "message": "\n\n".join(blocks)}
-    texts = [t for t in texts if t.strip()]
     return {"context": "\n\n".join(texts)} if texts else {}
 
 
@@ -637,8 +630,7 @@ def bridge_command(script=None, before=""):
 
 
 def hermes_binary():
-    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "hermes")
-    return local if os.path.exists(local) else shutil.which("hermes")
+    return base.find_command("hermes", os.path.expanduser("~"), use_path=True)
 
 
 def read_allowlist(path):
@@ -653,16 +645,43 @@ def read_allowlist(path):
 
 
 def run_hermes(exe, home, *args):
+    """hermes を、home の設定だけを読み書きするように動かす。
+
+    home がプロファイルのフォルダでなければ、hermes は起動のたびに active_profile を読み、選ばれているプロファイルへ
+    移る。home を決めた後に切り替えられても別の設定に書かないよう、既定のプロファイルを名指しする (1.0.8 で確認)。
+    """
+    if os.path.basename(os.path.dirname(os.path.abspath(home))) != "profiles":
+        args = ("--profile", "default") + args
     return subprocess.run([exe, *args], capture_output=True, text=True, timeout=60,
                           env=dict(os.environ, HERMES_HOME=home))
 
 
+def hermes_config(exe, home, verb, key, *args):
+    """hermes config を動かし、(終了コード, 標準出力) を返す。標準出力は伏せていない値を含みうるので、どこにも書かない。
+
+    時間切れなどの例外の文には、渡した値が入る。種類の名前だけにして投げ直す (OSError の文には入らない)。
+    """
+    try:
+        p = run_hermes(exe, home, "config", verb, key, *args)
+    except OSError:
+        raise
+    except Exception as e:
+        raise RuntimeError("hermes config %s を動かせない: %s (%s)" % (verb, key, type(e).__name__)) from None
+    return p.returncode, p.stdout
+
+
 def config_hooks(exe, home):
-    """config.yaml の hooks を dict で返す。読めなければ例外 (利用者の項目を消さないよう、書かない)。"""
-    p = run_hermes(exe, home, "config", "get", "hooks", "--json")
-    if p.returncode != 0:
-        raise RuntimeError((p.stderr or p.stdout).strip()[:300])
-    d = json.loads(p.stdout)
+    """config.yaml の hooks を dict で返す。読めなければ例外 (利用者の項目を消さないよう、書かない)。
+
+    書き戻すのに使うので、伏せない値 (--raw) で読む。付けないと、鍵らしい名前の値が「abcd...6789」のように伏せて返る。
+    """
+    code, out = hermes_config(exe, home, "get", "hooks", "--json", "--raw")
+    if code != 0:
+        raise RuntimeError("Hermes の hooks を読めない (終了コード %s。hermes config get hooks で確かめる)" % code)
+    try:
+        d = json.loads(out)
+    except ValueError:
+        raise RuntimeError("Hermes の hooks の答えが JSON でない") from None
     if not isinstance(d, dict):
         raise ValueError("hooks が読めない形")
     return d
@@ -696,6 +715,15 @@ def update_approvals(home, cmd, name, registered, final):
         return "written"
 
 
+def config_lock(home, wait=None):
+    """config.yaml を読んでから書き終えるまでのロック。この橋渡しの登録と、agent_convert.py の変換が使う。
+
+    hermes config にはロックが無い。登録は register_within が待つのをやめた後も続くので、同時に書くと、片方の
+    書いた項目が消える。wait 秒 (None なら無期限) で取れなければ TimeoutError。
+    """
+    return base.file_lock(os.path.join(home, ".claude-hook-bridge.lock"), wait)
+
+
 def register(script=None, force=False):
     """返り値: "none" (Hermes が無い) / "unchanged" / "written" / "revoked" / "skipped"。"""
     home = hermes_home(for_command=True)
@@ -703,6 +731,11 @@ def register(script=None, force=False):
     exe = hermes_binary()
     if not os.path.isfile(cfg) or not exe:
         return "none"
+    with config_lock(home):
+        return register_locked(home, cfg, exe, script, force)
+
+
+def register_locked(home, cfg, exe, script, force):
     name = os.path.basename(script or __file__)
     # 登録したコマンドの控え。控えがあるのに承認か設定の項目が欠けていれば、利用者が消したもの
     mark = os.path.join(home, "claude-hook-bridge.registered")
@@ -745,12 +778,12 @@ def register(script=None, force=False):
                 continue
             result = "written"
             if ours:            # コマンドだけを替え、利用者が足した指定 (fail_closed など) とほかのフックに触らない
-                p = run_hermes(exe, home, "config", "set", "hooks.%s.%d.command" % (event, ours[0]), cmd)
+                code = hermes_config(exe, home, "set", "hooks.%s.%d.command" % (event, ours[0]), cmd)[0]
             else:
                 new = old + [{"command": cmd, "timeout": HOOK_TIMEOUT}]
-                p = run_hermes(exe, home, "config", "set", "hooks." + event, json.dumps(new, ensure_ascii=False))
-            if p.returncode != 0:
-                sys.stderr.write("WARN: Hermes の設定に書けない: %s\n" % (p.stderr or p.stdout).strip()[:300])
+                code = hermes_config(exe, home, "set", "hooks." + event, json.dumps(new, ensure_ascii=False))[0]
+            if code != 0:
+                sys.stderr.write("WARN: Hermes の設定に書けない: hooks.%s (終了コード %s)\n" % (event, code))
                 return "skipped"
         # 設定を書けない入れ方の Hermes は、断っても終了コード 0 を返す。書けたかを読み直して確かめる
         hooks = config_hooks(exe, home)

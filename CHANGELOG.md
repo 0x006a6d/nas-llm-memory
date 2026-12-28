@@ -5,6 +5,23 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.18.0] - 2026-12-29
+
+### 端末: Claude Code の設定を Codex・agy・Hermes へ配る変換プログラムを足す
+
+Claude Code の skills・MCP・サブエージェント・フックを、Codex、Antigravity CLI (agy)、Hermes Agent へ配る agent_convert.py を足した (O-366)。ツールごとの置き場所と書式の違いは、このファイルの先頭の表にまとめてある。sender.py が実行のたびに呼ぶ。手で動かすときは --dry-run で、書かずに予定だけを見られる。
+
+- skills: 自作の skill に加えて、有効なプラグインと claude.ai から同期されたプラグインの skill を配る。Hermes へは専用の置き場を作って external_dirs に足す。codex と agy のプラグインの skill は、ほかのツールを呼ぶための手順なので配らない。
+- MCP: 正本を設定リポジトリの mcp.json に置く。コマンドがその端末に無い項目は飛ばす。
+- サブエージェント: Codex は TOML、agy は Markdown に書き換える。モデルは3段階で対応させる。道具の制限・permissionMode・専用のフックを配布先で再現できない定義は配らない。
+- フック: Codex 用の橋渡し codex_hook_bridge.py を足した。apply_patch はファイルごとの Write・Edit に分けてフックに見せる。hooks-manifest.json に codex 向けの項目が残っている間は登録しない。
+
+自分が書いた物は台帳 (~/.claude-spool/convert-state.json) に控え、手で書かれた物と後から変えられた物には触れない。
+
+橋渡しの共通部品 (agy_hook_bridge.py の claude_hooks) も変えた。agy・Hermes・Codex の3つで、プラグインのフックと if 条件つきのフックが動くようになる。if 条件は、確実に読み取れたコマンドだけを条件と照合し、読み取れないコマンドではフックを動かす。設定ファイルかプラグインの一覧が壊れている間は、道具の実行を止める。codex プラグインのフックは動かさない。
+
+使える if 条件の形と、対応していないことは README に書いた。Codex の MCP の配布には Python 3.11 以上が要る。
+
 ## [v0.17.0] - 2026-12-29
 
 ### skills: grove-insight、grove-search と文章規範3本を足す

@@ -1,11 +1,13 @@
 """sender.py の送信ループ: 断られたファイルの退避と、大きい会話の分割のテスト。"""
 import http.server
 import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -389,12 +391,37 @@ class TestMain(LoopCase):
             with mock.patch.multiple(
                     self.mod, spool_codex=mock.Mock(), spool_opencode=mock.Mock(),
                     spool_agy=mock.Mock(), register_agy_bridge=mock.Mock(),
-                    register_hermes_bridge=mock.Mock(), _send_pending=mock.Mock(return_value=done)), \
+                    register_hermes_bridge=mock.Mock(),
+                    convert_agent_settings=mock.Mock(), _send_pending=mock.Mock(return_value=done)), \
                     mock.patch.object(self.mod.ssl, "create_default_context"), \
                     mock.patch.object(self.mod.urllib.request, "build_opener"):
                 self.mod.main()
                 self.mod._send_pending.assert_called_once()
             self.assertEqual(old.exists(), not done)
+
+    def test_timed_out_conversion_leaves_no_process(self):
+        """時間切れでは、変換が起こしたプログラムも終わらせる。残すと、後から古い設定を書き戻しうる。"""
+        late, pids = self.spool / "late", self.spool / "pids"
+        (self.spool / "agent_convert.py").write_text(
+            "import os, subprocess\n"
+            "p = subprocess.Popen(['sh', '-c', 'sleep 3; echo x > \"$0\"', %r])\n"
+            "open(%r, 'w').write('%%d %%d' %% (os.getpid(), p.pid))\n"
+            "p.wait()\n" % (str(late), str(pids)), encoding="utf-8")
+        with mock.patch.object(self.mod, "__file__", str(self.spool / "sender.py")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.mod.convert_agent_settings(timeout=1.5)
+        self.assertIn("動かせなかった", err.getvalue())
+        self.assertEqual(len(pids.read_text().split()), 2)
+        time.sleep(2.5)
+        self.assertFalse(late.exists())
+
+    def test_conversion_errors_are_passed_on(self):
+        (self.spool / "agent_convert.py").write_text(
+            "import sys\nsys.stderr.write('困った')\nsys.exit(1)\n", encoding="utf-8")
+        with mock.patch.object(self.mod, "__file__", str(self.spool / "sender.py")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.mod.convert_agent_settings()
+        self.assertEqual(err.getvalue(), "困った")
 
     def test_timeout_grows_with_size(self):
         self.assertEqual(self.mod._timeout(1000), 60)
