@@ -63,8 +63,10 @@ class AgyHookBridgeTest(unittest.TestCase):
         self.transcript.write_text(
             "\n".join(json.dumps(x, ensure_ascii=False) for x in AGY_TRANSCRIPT) + "\n", encoding="utf-8")
         env = mock.patch.dict(os.environ, {"AGY_BRIDGE_SETTINGS": str(self.settings),
-                                           "AGY_BRIDGE_SKIP": "agent-state-hook"})
+                                           "AGY_BRIDGE_SKIP": ""})      # 空なら既定の式
         env.start()
+        for k in ("TMUX_PANE", "CLAUDECODE"):   # テストを流したペインと、流した側に左右されない (env.stop で戻る)
+            os.environ.pop(k, None)
         self.addCleanup(env.stop)
 
     def write_settings(self, hooks):
@@ -255,8 +257,56 @@ class AgyHookBridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.handle(self.pre())["decision"], "deny")
 
     def test_other_events_and_missing_settings_allow(self):
-        self.assertEqual(self.bridge.handle({"hookEventName": "PostToolUse"}), {"decision": "allow"})
+        self.assertEqual(self.bridge.handle({"hookEventName": "PostInvocation"}), {"decision": "allow"})
         self.assertEqual(self.bridge.handle(self.pre()), {"decision": "allow"})
+
+    def test_pane_state_is_written_as_claude_code_events(self):
+        """SessionStart と PostToolUse は状態を書くだけ。子の会話と、2 回目以降の PreInvocation では書かない。"""
+        log, ran = self.tmp / "state.log", self.tmp / "ran"
+        state = self.script("agent-state-hook", 'printf "%%s %%s %%s\\n" "$1" "$TMUX_PANE" "$(cat)" >> "%s"' % log)
+        mark = {"type": "command", "command": "touch " + shlex.quote(str(ran))}
+
+        def conf(stop="exit 0"):
+            self.write_settings({"SessionStart": [{"hooks": [{"type": "command", "command": state + " claude"}, mark]}],
+                                 "PostToolUse": [{"hooks": [mark]}],
+                                 "Stop": [{"hooks": [{"type": "command", "command": stop}]}]})
+
+        def wrote(event):
+            log.unlink(missing_ok=True)
+            out = self.bridge.handle(event)
+            lines = log.read_text().splitlines() if log.exists() else []
+            return out, [(l.split(" ", 2)[0], l.split(" ", 2)[1], json.loads(l.split(" ", 2)[2])) for l in lines]
+
+        def body(name, **kw):
+            return [("agy", "%8", dict(kw, hook_event_name=name, session_id="conv-1"))]
+        conf()
+        first = {"hookEventName": "PreInvocation", "conversationId": "conv-1", "cwd": str(self.tmp),
+                 "invocationNum": 0, "lastUserInput": "直して"}
+        allow = {"decision": "allow"}
+        with mock.patch.dict(os.environ, {"TMUX_PANE": "%8"}):
+            for event, answer, state_body in (
+                    (dict(self.pre(), hookEventName="SessionStart"), {}, body("SessionStart")),
+                    (first, {}, body("UserPromptSubmit", prompt="直して")),
+                    (dict(first, invocationNum=1), {}, []),
+                    (self.pre(), allow, body("PreToolUse")),
+                    (dict(self.pre(), hookEventName="PostToolUse"), {}, body("PostToolUse")),
+                    (self.stop(), allow, body("Stop"))):
+                self.assertEqual(wrote(event), (answer, state_body), event["hookEventName"])
+                self.assertEqual(wrote(dict(event, parentConversationId="p"))[1], [], event["hookEventName"])
+            conf("echo まだ >&2; exit 2")
+            out, lines = wrote(self.stop())
+            self.assertEqual((out["decision"], lines), ("continue", []))
+            conf()
+            with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):      # Claude Code の中から起動された
+                self.assertEqual(wrote(self.stop()), (allow, []))
+        self.assertFalse(ran.exists())
+        self.assertEqual(wrote(self.stop())[1], [])     # ペインの番号が無い
+
+    def test_state_only_events_are_registered_with_a_short_timeout(self):
+        entry = self.bridge.bridge_entry("/x/bridge.py")
+        self.assertEqual(sorted(entry), ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"])
+        self.assertEqual((entry["SessionStart"][0]["timeout"], entry["PostToolUse"][0]["hooks"][0]["timeout"],
+                          entry["PostToolUse"][0]["matcher"], entry["Stop"][0]["timeout"]), (10, 10, "*", self.bridge.HOOK_TIMEOUT))
 
     def test_all_matching_hooks_run_and_any_deny_wins(self):
         mark = self.tmp / "audit-ran"

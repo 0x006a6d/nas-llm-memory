@@ -8,15 +8,18 @@ import os
 import shlex
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "terminal" / "hooks"))
+import agent_convert  # noqa: E402
 import agy_hook_bridge as base  # noqa: E402
 import codex_hook_bridge as bridge  # noqa: E402
 import hermes_hook_bridge as hermes  # noqa: E402
@@ -64,6 +67,8 @@ class Case(unittest.TestCase):
                   mock.patch.object(base, "CACHE_DIR", str(self.tmp / "cache"))):
             p.start()
             self.addCleanup(p.stop)
+        for k in ("TMUX_PANE", "CLAUDECODE", "CODEX_HOME"):     # テストを流した側に左右されない (p.stop で戻る)
+            os.environ.pop(k, None)
 
     def write(self, event, *commands, matcher="", **extra):
         self.settings.write_text(json.dumps({"hooks": {event: [
@@ -259,6 +264,418 @@ class CodexHookBridgeTest(Case):
         self.assertEqual(json.loads(self.seen.read_text())["tool_response"]["stdout"], "出力")
 
 
+class StateTest(Case):
+    """ペインの状態を書くフック。にせの agent-state-hook が、受け取った名前・ペイン・入力を書き残す。"""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "state.log"
+        self.hook = self.tmp / "dot files" / "agent-state-hook"
+        self.hook.parent.mkdir()
+        self.hook.write_text('#!/bin/sh\nprintf "%%s %%s %%s\\n" "$1" "$TMUX_PANE" "$(cat)" >> "%s"\n' % self.log)
+        self.hook.chmod(0o755)
+        self.command = '"$HOME/dot files/agent-state-hook" claude'
+        p = mock.patch.dict(os.environ, {"TMUX_PANE": "%7"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def conf(self, *stop, command=None, **extra):
+        """状態のフックは SessionStart だけに登録する (Stop などの登録が無くても、対応するイベントで書く)。"""
+        self.settings.write_text(json.dumps(dict({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": command or self.command, "timeout": 5}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": c} for c in stop]}]}}, **extra)))
+
+    def wrote(self):
+        """書かれた (名前, ペイン, 入力) の並び。読んだら空にする。"""
+        lines = self.log.read_text().splitlines() if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        return [(*l.split(" ", 2)[:2], json.loads(l.split(" ", 2)[2])) for l in lines]
+
+    def test_every_event_is_passed_on(self):
+        self.conf()
+        for event, kw in (("SessionStart", {"source": "compact"}), ("UserPromptSubmit", {"prompt": " 直して\n"}),
+                          ("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+                          ("PostToolUse", {"tool_name": "Bash", "tool_input": {}, "tool_response": "x" * 99}),
+                          ("PermissionRequest", {"agent_id": "a1"}), ("SubagentStop", {"agent_id": "a1"}),
+                          ("Stop", {}), ("SessionEnd", {})):
+            self.assertEqual(self.call(event, **kw), {}, event)
+            want = {k: v for k, v in kw.items() if k in ("source", "prompt", "agent_id")}
+            self.assertEqual(self.wrote(), [("codex", "%7", dict(want, hook_event_name=event, session_id="s1"))])
+        self.assertEqual(self.call("Interrupt"), {})        # 状態のフックは知らないイベントなので、Stop として渡す
+        self.assertEqual(self.wrote(), [("codex", "%7", {"hook_event_name": "Stop", "session_id": "s1"})])
+        self.assertEqual(self.call("PreCompact"), {})
+        self.assertEqual(self.wrote(), [])
+
+    def test_stop_is_written_only_when_the_turn_ends(self):
+        for stop, ends in (("echo 続けて >&2; exit 2", False), ("echo '{\"decision\": \"block\", \"reason\": \"x\"}'", False),
+                           ("exit 0", True), ("exit 1", True), ("echo '{\"continue\": false}'", True)):
+            self.conf("exit 0", stop)
+            self.assertEqual(bool(self.call("Stop")), not ends, stop)
+            self.assertEqual(len(self.wrote()), int(ends), stop)
+        with mock.patch.object(bridge, "answer", side_effect=RuntimeError):     # 橋渡しの失敗では、Codex は止まる
+            self.assertRaises(RuntimeError, self.call, "Stop")
+        self.assertEqual(len(self.wrote()), 1)
+
+    def test_prompt_is_written_before_slow_hooks_end(self):
+        """agentctl は受け付けを 10 秒までしか待たない。"""
+        self.settings.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": c} for c in (self.command, 'cat >/dev/null; sleep 1; cp "%s" "%s"' % (
+                self.log, self.seen))]}]}}))
+        self.assertEqual(self.call("UserPromptSubmit", prompt="p"), {})
+        self.assertIn('"UserPromptSubmit"', self.seen.read_text())
+
+    def test_idle_after_a_rejection_never_overtakes_working(self):
+        """拒否の答えのほうが早く出ても、先の書き込みが終わってから待ちに戻す。終わらなければ書かない。"""
+        slow = 'case "$b" in *UserPromptSubmit*) sleep %s;; esac'
+        self.hook.write_text('#!/bin/sh\nb="$(cat)"\n' + slow % "0.7" + '\nprintf "%%s %%s %%s\\n" "$1" "$TMUX_PANE" "$b"'
+                             ' >> "%s"\n' % self.log)
+        self.settings.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": c} for c in (self.command, "cat >/dev/null; exit 2")]}]}}))
+        self.assertEqual(self.call("UserPromptSubmit", prompt="p")["decision"], "block")
+        self.assertEqual([w[2]["hook_event_name"] for w in self.wrote()], ["UserPromptSubmit", "Stop"])
+        started = []
+        with mock.patch.object(base, "start_state", side_effect=lambda n, b, l: started.append(b) or (lambda extra=0: False)):
+            self.assertEqual(self.call("UserPromptSubmit", prompt="p")["decision"], "block")
+        self.assertEqual([b["hook_event_name"] for b in started], ["UserPromptSubmit"])
+
+    def test_rejected_prompt_goes_back_to_idle(self):
+        """Codex は拒否した発言の後に Stop を送らないので、橋渡しが待ちに戻す。"""
+        conf = {"SessionStart": [{"hooks": [{"type": "command", "command": self.command}]}]}
+        for hook, rejected in (("echo だめ >&2; exit 2", True), ("exit 1", False),
+                               ("echo '{\"decision\": \"block\", \"reason\": \"x\"}'", True), ("echo 文脈", False)):
+            self.settings.write_text(json.dumps({"hooks": dict(conf, UserPromptSubmit=[
+                {"hooks": [{"type": "command", "command": hook}]}])}))
+            self.assertEqual(self.call("UserPromptSubmit", prompt="p").get("decision") == "block", rejected, hook)
+            want = [("codex", "%7", {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "p"})]
+            if rejected:
+                want.append(("codex", "%7", {"hook_event_name": "Stop", "session_id": "s1"}))
+            self.assertEqual(self.wrote(), want, hook)
+
+    def test_nothing_is_written_when_started_inside_claude_code(self):
+        self.conf()
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"):
+                self.call(event)
+        self.assertEqual(self.wrote(), [])
+
+    def test_hooks_go_on_when_the_file_does_not_answer(self):
+        """hooks.json を開いたまま返ってこない (相手のいない名前つきパイプ) とき、状態だけを書かず、ほかのフックは動く。"""
+        path = self.tmp / ".codex" / "hooks.json"
+        path.parent.mkdir()
+        os.mkfifo(path)
+
+        def release():      # 裏に残った読み取りを終わらせる
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        self.addCleanup(release)
+        self.settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+            {"type": "command", "command": c} for c in (self.command, "cat >/dev/null; echo だめ >&2; exit 2")]}]}}))
+        started = time.monotonic()
+        with mock.patch.object(base, "STATE_BUDGET", 0.5):
+            self.assertEqual(self.bash()["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.wrote(), [])
+        # 本体として動かしても、Codex の制限時間 (3 秒) までに答えて終わる
+        started = time.monotonic()
+        p = subprocess.run([sys.executable, bridge.__file__], input=b'{"hook_event_name": "Interrupt", "session_id": "s1"}',
+                           capture_output=True, timeout=20)
+        self.assertLess(time.monotonic() - started, bridge.STATE_ONLY["Interrupt"])
+        self.assertEqual((p.returncode, json.loads(p.stdout)), (0, {}))
+        self.assertEqual(self.wrote(), [])
+
+    def test_time_spent_reading_is_taken_from_the_time_to_write(self):
+        self.conf()
+        with mock.patch.object(bridge, "state_entry_remains", side_effect=lambda: time.sleep(0.5)), \
+                mock.patch.object(base, "start_state", return_value=lambda extra=0: True) as start:
+            self.call("SessionEnd")
+        self.assertLessEqual(start.call_args[0][2], bridge.SHORT_BUDGET - 0.5)
+
+    def test_unfinished_reading_counts_as_remaining(self):
+        for got, count in ((("late", None), 0), (("error", None), 0), (("ok", True), 0), (("ok", False), 1)):
+            with mock.patch.object(base, "within", return_value=got), mock.patch.object(bridge, "answer", return_value={}), \
+                    mock.patch.object(base, "start_state", return_value=lambda extra=0: True) as start:
+                self.assertEqual(self.call("Stop"), {})
+            self.assertEqual(start.call_count, count, got)
+
+    def test_nothing_is_written_while_a_separate_entry_remains(self):
+        """別に書かれた項目が、どのイベントに 1 つでも残っていれば書かない。CODEX_HOME があればその中を見る。"""
+        self.conf()
+        entry = {"type": "command", "command": "/x/agent-state-hook codex"}
+        for folder, env in ((".codex", {}), ("other", {"CODEX_HOME": str(self.tmp / "other")})):
+            path = self.tmp / folder / "hooks.json"
+            path.parent.mkdir()
+            with mock.patch.dict(os.environ, env):
+                for text, count in ((json.dumps({"hooks": {"SessionEnd": [{"hooks": [{"command": "a"}, entry]}]}}), 0),
+                                    ("{", 0), ('{"hooks": {"Stop": [{}]}}', 0),     # 読めなければ、残っているものとする
+                                    (json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}}), 1),
+                                    ('{"hooks": {}}', 1)):
+                    path.write_text(text)
+                    self.bash()
+                    self.assertEqual(len(self.wrote()), count, text)
+
+    def test_only_the_state_hook_gets_the_pane(self):
+        """stop_chain.sh のように中から状態のフックを呼ぶフックにも、ペインは渡さない。"""
+        chain = self.tmp / "stop_chain.sh"
+        chain.write_text('echo "[$TMUX_PANE]" > "%s"\n"%s" claude </dev/null\n' % (self.seen, self.hook))
+        self.conf("sh " + shlex.quote(str(chain)))
+        self.call("Stop")
+        self.assertEqual(self.seen.read_text().strip(), "[]")
+        lines = self.log.read_text().splitlines()
+        self.assertEqual([l.split(" ")[:2] for l in lines], [["claude", ""], ["codex", "%7"]])
+
+    def test_nothing_is_written_without_registration_or_pane(self):
+        self.write("PreToolUse", "exit 0")
+        self.bash()
+        self.settings.unlink()
+        self.bash()
+        for command in ("/x/other-hook claude", '"%s" codex' % self.hook, '"%s"' % self.hook, "echo '"):
+            self.conf(command=command)
+            self.bash()
+        self.conf(disableAllHooks=True)
+        self.bash()
+        self.assertEqual(self.wrote(), [])
+        self.conf()
+        with mock.patch.dict(os.environ):
+            del os.environ["TMUX_PANE"]
+            with mock.patch.object(base, "state_command") as asked:
+                self.bash()
+            asked.assert_not_called()
+        self.assertEqual(self.wrote(), [])
+
+    def test_registration_with_args(self):
+        self.settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": str(self.hook), "args": ["claude"]}]}]}}))
+        self.bash()
+        self.assertEqual([w[:2] for w in self.wrote()], [("codex", "%7")])
+
+    def test_quoted_name_is_replaced_and_the_path_is_still_expanded(self):
+        path = '"$HOME/dot files/agent-state-hook"'
+        for last in ("claude", '"claude"', "'claude'", '"claude"  \n'):
+            self.conf(command=path + " " + last)
+            self.assertEqual(base.state_command("codex"), path + " codex", last)
+            self.bash()
+            self.assertEqual([w[:2] for w in self.wrote()], [("codex", "%7")], last)
+
+    def test_pattern_set_by_the_user_also_looks_at_args(self):
+        """args の形の登録は、ほかのフックと同じく、引数とも照合する。文字列の登録は、全体とだけ照合する。"""
+        for entry, pattern, count in (({"command": str(self.hook), "args": ["claude"]}, "^claude$", 0),
+                                      ({"command": str(self.hook), "args": ["claude"]}, "^codex$", 1),
+                                      ({"command": self.command}, "^claude$", 1)):
+            self.settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [dict(entry, type="command")]}]}}))
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_SKIP": pattern}):
+                self.bash()
+                self.assertEqual(len(base.claude_hooks("Stop", "")), count)
+            self.assertEqual(len(self.wrote()), count, pattern)
+
+    def test_pattern_set_by_the_user_still_excludes_it(self):
+        self.conf()
+        for pattern, count in (("agent-state-hook", 0), ("state", 0), ("other", 1), ("(", 1)):
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_SKIP": pattern}), mock.patch("sys.stderr"):
+                self.bash()
+            self.assertEqual(len(self.wrote()), count, pattern)
+
+    def test_slow_or_broken_state_hook_changes_nothing(self):
+        deny = "cat >/dev/null; echo だめ >&2; exit 2"
+        for body in ("#!/bin/sh\nsleep 30\n", "#!/bin/sh\necho x >&2; exit 2\n", "#!/no/such/shell\n"):
+            self.hook.write_text(body)
+            conf = {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": c} for c in (self.command, deny)]}]}}
+            self.settings.write_text(json.dumps(conf))
+            started = time.monotonic()
+            with mock.patch.object(base, "STATE_BUDGET", 1):
+                self.assertEqual(self.bash()["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertEqual(self.call("SessionStart"), {})
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_state_is_written_while_other_hooks_run(self):
+        self.settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+            {"type": "command", "command": c} for c in (self.command, 'cat >/dev/null; sleep 1; cp "%s" "%s"' % (
+                self.log, self.seen))]}]}}))
+        self.bash()
+        self.assertTrue(self.seen.exists())         # ほかのフックが終わる前に書かれている
+
+
+class StateRegisterTest(Case):
+    def setUp(self):
+        super().setUp()
+        self.HOOK = str(self.tmp / "dotfiles" / "bin" / "agent-state-hook")
+        Path(self.HOOK).parent.mkdir(parents=True)
+        Path(self.HOOK).write_text("#!/bin/sh\n")
+        Path(self.HOOK).chmod(0o755)
+        self.cfg = self.tmp / ".codex"
+        self.cfg.mkdir()
+        self.path = self.cfg / "hooks.json"
+
+    def entry(self, command, **kw):
+        return dict({"type": "command", "command": command, "timeout": 5}, **kw)
+
+    def register(self):
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            got = bridge.register(str(self.cfg))
+        return got, json.loads(self.path.read_text())["hooks"], err.getvalue()
+
+    def old(self):
+        ours = self.entry(self.HOOK + " codex")
+        hooks = {e: [{"hooks": [ours]}] for e in ("SessionStart", "SessionEnd", "PermissionRequest", *bridge.EVENTS)}
+        hooks["Stop"].append({"hooks": [self.entry("mine")]})
+        hooks["PreToolUse"] = [{"matcher": "Bash", "hooks": [self.entry("a"), ours, self.entry("b")]}]
+        hooks["PreCompact"] = [{"hooks": [self.entry(c) for c in (
+            self.HOOK + " claude", self.HOOK + " codex x", "env A=1 " + self.HOOK + " codex", "x-agent-state-hook codex")]}]
+        return hooks
+
+    def test_new_events_and_timeouts(self):
+        self.path.write_text('{"hooks": {}}')
+        got, hooks, err = self.register()
+        self.assertEqual((got, err), ("written", ""))
+        self.assertEqual({e: g[0]["hooks"][0]["timeout"] for e, g in hooks.items()}, {
+            "PreToolUse": 90, "PostToolUse": 90, "UserPromptSubmit": 90, "Stop": 90,
+            "SessionStart": 10, "PermissionRequest": 10, "SubagentStop": 10, "SessionEnd": 3, "Interrupt": 3})
+
+    def replace(self):
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            got = bridge.replace_state_entries(str(self.cfg))
+        return got, json.loads(self.path.read_text())["hooks"], err.getvalue()
+
+    def test_nothing_to_remove_when_the_file_has_no_hooks(self):
+        self.write("SessionStart", '"%s" claude' % self.HOOK)
+        for text in ("{}", '{"hooks": null}', '{"hooks": {}}'):
+            self.path.write_text(text)
+            with mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(bridge.replace_state_entries(str(self.cfg)), "unchanged", text)
+            self.assertEqual((self.path.read_text(), err.getvalue()), (text, ""))
+
+    def test_registering_keeps_every_existing_entry_in_place(self):
+        """定期実行の経路。状態を書ける端末でも、信頼の記録が使う並びの番号を変えない。"""
+        self.write("SessionStart", '"%s" claude' % self.HOOK)
+        self.path.write_text(json.dumps({"hooks": self.old()}))
+        conv = agent_convert.Convert(self.tmp)
+        with mock.patch.object(conv, "manifest_blocks", return_value=""):
+            conv.apply_hooks("codex", "codex_hook_bridge", None)
+        self.assertEqual((len(conv.report["added"]), conv.report["errors"]), (1, []))
+        hooks = json.loads(self.path.read_text())["hooks"]
+        for event, groups in self.old().items():
+            self.assertEqual(hooks[event][:len(groups)], groups, event)
+        for event in (*bridge.EVENTS, *bridge.STATE_ONLY):
+            self.assertEqual(len(hooks[event]), len(self.old().get(event, [])) + 1, event)
+        self.assertEqual(self.register(), ("unchanged", hooks, ""))
+
+    def test_separate_entries_are_removed_only_when_asked(self):
+        self.write("SessionStart", '"%s" claude' % self.HOOK)
+        self.path.write_text(json.dumps({"hooks": self.old()}))
+        self.register()
+        got, hooks, err = self.replace()
+        self.assertEqual((got, err.count("\n"), "7 件外した" in err, "/hooks" in err), ("written", 1, True, True))
+        commands = {e: [[h["command"] for h in g["hooks"]] for g in groups] for e, groups in hooks.items()}
+        mine = [bridge.bridge_command()]
+        self.assertEqual(commands["PreToolUse"], [["a", "b"], mine])
+        self.assertEqual(commands["Stop"], [["mine"], mine])
+        for event in ("SessionStart", "SessionEnd", "PermissionRequest", "SubagentStop", "PostToolUse", "UserPromptSubmit"):
+            self.assertEqual(commands[event], [mine], event)
+        self.assertEqual(hooks["PreCompact"], self.old()["PreCompact"])      # 形の違う物は残す
+        self.assertEqual(hooks["PreToolUse"][0]["matcher"], "Bash")
+        self.assertEqual(self.replace(), ("unchanged", hooks, ""))
+
+    def test_separate_entries_stay_unless_the_registered_bridge_can_write(self):
+        """登録が足りない・Claude Code の設定に登録が無い・読めない・利用者の式で除いている・版が古いか動かない。"""
+        def refused(why):
+            before = self.path.read_text()
+            got, _, err = self.replace()
+            self.assertEqual((got, err.count("\n"), why in err), ("refused", 1, True), err)
+            self.assertEqual(self.path.read_text(), before)
+        good = '"%s" claude' % self.HOOK
+        self.write("SessionStart", good)
+        self.path.write_text(json.dumps({"hooks": self.old()}))
+        refused("登録されていないイベント")
+        self.register()
+        self.write("Stop", "x")
+        refused("状態を書けない")
+        self.settings.write_text("{")
+        refused("状態を書けない")
+        self.write("SessionStart", good)
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_SKIP": "agent-state"}):
+            refused("状態を書けない")
+        registered = self.path.read_text()
+        other = self.tmp / "clone" / "codex_hook_bridge.py"
+        other.parent.mkdir()
+        for body in ("print('{}')", "raise SystemExit(1)",          # 1 つ目は、引数を知らない前の版の答え
+                     "print('{\"events\": [\"Stop\"], \"ready\": true}')"):
+            other.write_text(body)
+            self.path.write_text(registered.replace(bridge.bridge_command(), "%s %s" % (sys.executable, other)))
+            refused("版だと確かめられない")
+
+    def test_entries_stay_unless_the_script_can_run(self):
+        """登録の文字列だけでなく、指しているスクリプトを確かめる。Claude Code の中では、書けないと答える。"""
+        self.write("SessionStart", '"%s" claude' % self.HOOK)
+        self.path.write_text(json.dumps({"hooks": self.old()}))
+        self.register()
+        plain, folder = self.tmp / "plain" / "agent-state-hook", self.tmp / "folder" / "agent-state-hook"
+        plain.parent.mkdir()
+        plain.write_text("#!/bin/sh\n")
+        folder.mkdir(parents=True)
+        for command, extra in (('"$HOME/gone/agent-state-hook" claude', {}), ("%s claude" % plain, {}),
+                               ("%s claude" % folder, {}), ("'$HOME/dotfiles/bin/agent-state-hook' claude", {}),
+                               ("%s claude" % os.path.relpath(self.HOOK), {}), ("agent-state-hook claude", {}),
+                               ("$HOME/dotfiles/bin/agent-state-hook", {"args": ["claude"]})):
+            self.write("SessionStart", command, **extra)
+            before = self.path.read_text()
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):    # 本物の agent-state-hook が見えないように
+                got, _, err = self.replace()
+            self.assertEqual((got, "実行できない" in err, self.path.read_text() == before), ("refused", True, True), command)
+        self.write("SessionStart", '"$HOME/dotfiles/bin/agent-state-hook" claude')
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            got, _, err = self.replace()
+            self.assertEqual((got, "CLAUDECODE" in err, self.path.read_text() == before), ("refused", True, True))
+        for command, extra, env in (('"$HOME/dotfiles/bin/agent-state-hook" claude', {}, {}),
+                                    ("~/dotfiles/bin/agent-state-hook claude", {}, {}), (self.HOOK, {"args": ["claude"]}, {}),
+                                    ("agent-state-hook claude", {}, {"PATH": "%s:%s" % (Path(self.HOOK).parent, os.environ["PATH"])})):
+            self.write("SessionStart", command, **extra)
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(bridge.state_events()["why"], "", command)
+        self.write("SessionStart", '"$HOME/dotfiles/bin/agent-state-hook" claude')
+        self.assertEqual(self.replace()[0], "written")
+
+    def test_codex_home_is_the_place_that_is_changed(self):
+        self.write("SessionStart", '"%s" claude' % self.HOOK)
+        other = self.tmp / "other" / "hooks.json"
+        other.parent.mkdir()
+        for path in (self.path, other):
+            path.write_text(json.dumps({"hooks": self.old()}))
+        before = self.path.read_text()
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(other.parent), "TMUX_PANE": "%7"}), \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(bridge.register(), "written")
+            self.assertTrue(bridge.state_entry_remains())
+            self.assertEqual(bridge.replace_state_entries(), "written")
+            self.assertFalse(bridge.state_entry_remains())
+            self.assertIn(str(other), err.getvalue())
+        self.assertEqual(self.path.read_text(), before)
+        self.assertTrue(bridge.state_entry_remains())       # CODEX_HOME が無ければ ~/.codex
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / "none")}):
+            self.assertEqual(bridge.register(), "none")
+
+    def test_replace_is_reached_from_the_command_line(self):
+        self.write("SessionStart", '"%s" claude' % self.HOOK)
+        self.path.write_text(json.dumps({"hooks": self.old()}))
+        run = lambda *a: subprocess.run([sys.executable, bridge.__file__, *a], stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True)
+        p = run("--replace-state-entries")
+        self.assertEqual((p.returncode, p.stdout), (1, "refused\n"))
+        self.assertEqual(run("--register").stdout, "written\n")
+        p = run("--replace-state-entries")
+        self.assertEqual((p.returncode, p.stdout), (0, "written\n"))
+        self.assertNotIn("agent-state-hook codex\"", json.dumps(json.loads(self.path.read_text())["hooks"]["Stop"]))
+
+    def test_new_events_use_the_script_already_registered(self):
+        other = self.tmp / "clone" / "codex_hook_bridge.py"
+        other.parent.mkdir()
+        other.write_text("")
+        command = "%s %s" % (sys.executable, other)
+        self.path.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [self.entry(command)]}]}}))
+        _, hooks, _ = self.register()
+        self.assertEqual({h["command"] for groups in hooks.values() for g in groups for h in g["hooks"]}, {command})
+
+
 class RegisterTest(Case):
     def test_appended_after_existing_hooks_once(self):
         cfg = self.tmp / ".codex"
@@ -274,8 +691,7 @@ class RegisterTest(Case):
         new = json.loads(path.read_text())["hooks"]
         for event, groups in old["hooks"].items():
             self.assertEqual(new[event][:1], groups)
-        self.assertEqual(len(new["SessionStart"]), 1)
-        for event in bridge.EVENTS:
+        for event in (*bridge.EVENTS, *bridge.STATE_ONLY):
             self.assertIn("codex_hook_bridge.py", new[event][-1]["hooks"][0]["command"])
         self.assertEqual(bridge.register(str(cfg)), "unchanged")
 
@@ -318,7 +734,7 @@ class RegisterTest(Case):
 
         def data(python):
             return {"hooks": {e: [{"hooks": [{"type": "command", "command": python + " " + quoted, "timeout": 90}]}]
-                              for e in bridge.EVENTS}}
+                              for e in (*bridge.EVENTS, *bridge.STATE_ONLY)}}
         path = cfg / "hooks.json"
         path.write_text(json.dumps(data(sys.executable)))
         before = path.read_text()

@@ -5,6 +5,18 @@
 修正のみは PATCH。dashboard など claude-config 側の変更もここに書く(一冊主義)。
 v0.0.1 以前の経緯は git log と docs/ を参照。
 
+## [v0.24.0] - 2026-12-29
+
+### 端末: Codex と agy の橋渡しで、tmux のペインの状態も書く
+
+Claude Code の設定に登録した `agent-state-hook` を、Codex と agy でも橋渡しが動かす。書き手の名前は引数の `claude` を `codex`・`agy` に替える。Hermes は、フックが常駐の gateway の中で動いてペインの番号が渡らないので、対象に入れていない (O-382)。
+
+- Codex: SessionStart・SessionEnd・PermissionRequest・SubagentStop・Interrupt を、状態を書くためだけに登録に足す。SessionEnd と Interrupt の制限時間は 3 秒 (Codex 0.180.0 の上限)。Stop は、どのフックも続けさせなかったときだけ書く。発言が拒否されたときは入力待ちに戻す。
+- Codex の `hooks.json` に別に書いた `agent-state-hook codex` の項目は、定期実行では外さない。残っている間は橋渡しが状態を書かない。切り替えは `python3 codex_hook_bridge.py --replace-state-entries` を手で動かし、Codex の `/hooks` で信頼し直す。
+- agy: SessionStart・PreInvocation の 1 回目・PreToolUse・PostToolUse・Stop で書く。agy に承認と終了のイベントは無いので、承認待ちは作業中のままになり、終了しても状態ファイルは残る。
+- Claude Code の中から起動された Codex・agy (`CLAUDECODE` がある) は、Claude Code のペインの状態を書かない。
+- 変換: 有効なプラグインのフォルダが 1 つ無いと skills の配布を全部やめていたのを、その分だけ飛ばして残りを配るようにした。前に配ったリンクは残し、初めて見つけた回に WARN を出す。
+
 ## [v0.23.1] - 2026-12-29
 
 ### ingest: 会話記録のマスクを行ごとにかける

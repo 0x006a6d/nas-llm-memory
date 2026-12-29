@@ -18,7 +18,9 @@
   - 自分が書いた分は台帳 (~/.claude-spool/convert-state.json) に記録し、正本から消えた物は次の実行で外す
   - 台帳に無い物 (手で書かれた物) と、書いた後に中身を変えられた物には触れない
   - 設定フォルダが無いツールの分は何もしない
-  - 正本か台帳を読めないときは、消えたのと区別できないので、その種類は何も変えない
+  - 正本か台帳を読めないときは、消えたのと区別できないので、その種類は何も変えない。有効なプラグインのフォルダが
+    無いだけなら、そのプラグインの skills だけを飛ばし (前に配った分は残す)、残りを配る。初めて見つけた回だけ、--quiet でも
+    標準エラーに WARN を出す
   - 同期されたプラグインの置き場所の名前はアカウントの ID を含むので、台帳と出力では * に伏せる
 
 対応の外:
@@ -117,6 +119,11 @@ def mask(text):
 
 def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sign(path):
+    """台帳に書くパス。伏せた所の違いも分かるよう、伏せたときはハッシュを添える。"""
+    return path if path is None or mask(path) == path else f"{mask(path)} {digest(path)}"
 
 
 class SourceError(Exception):
@@ -403,7 +410,9 @@ class Convert:
         self.spool = self.home / ".claude-spool"
         self.state_path = self.spool / "convert-state.json"
         self.state = {}
-        self.report = {"added": [], "updated": [], "removed": [], "kept": [], "errors": []}
+        self.report = {"added": [], "updated": [], "removed": [], "kept": [], "warnings": [], "errors": []}
+        self.missing_plugins = []       # 一覧にあるのにフォルダが無いプラグイン (名前, 置き場, 版の親フォルダか None)
+        self.usable_plugins = {}        # フォルダのあるプラグイン {名前: ([置き場], {skill の名前})}
 
     def note(self, kind, line):
         line = mask(line)
@@ -558,8 +567,9 @@ class Convert:
                 name = p.get("name")
                 if not isinstance(name, str) or not NAME.fullmatch(name):
                     raise SourceError(f"プラグインの名前を読めない: {path}")
-                if f"{name}@{p.get('marketplaceName')}" not in SKIP_SKILL_PLUGINS:
-                    yield name, base / name
+                # 端末で入れたプラグインと同じ形の名前にする (同じプラグインかどうかを、この名前で比べる)
+                market = p.get("marketplaceName")
+                yield f"{name}@{market}" if market else name, base / name
 
     def skills_source(self):
         """配る skill を {名前: フォルダ} で返す。同じ名前は ~/.claude/skills、先に読んだプラグインの順に優先。
@@ -570,19 +580,47 @@ class Convert:
         if not root.is_dir():
             raise SourceError(f"フォルダが無い: {root}")
         items = self.skill_dirs(root.resolve())
-        for plugin, path in [*self.plugin_roots(), *self.synced_plugin_roots()]:
-            if plugin in SKIP_SKILL_PLUGINS:
+        cache = self.home / ".claude" / "plugins" / "cache"
+        roots = [r for r in (*self.plugin_roots(), *self.synced_plugin_roots()) if r[0] not in SKIP_SKILL_PLUGINS]
+        there = {path: path.is_dir() for _, path in roots}
+        order = []
+        for plugin, path in roots:
+            if there[path]:
+                order.append((plugin, path))
                 continue
-            if not path.is_dir():
-                raise SourceError(f"プラグイン {plugin} のフォルダが無い: {path}")
+            # 一時的に無いだけかもしれないので、前に配った分は残す (apply_skills)
+            self.note("kept", f"skills: プラグイン {plugin} のフォルダが無いので、その分は配らない: {path}")
+            # 置き場は cache/マーケットプレイス/プラグイン/版。版だけが変わって無くなったときも、前の版の分を残す
+            versioned = cache in path.parents and len(path.relative_to(cache).parts) == 3
+            self.missing_plugins.append((plugin, path, path.parent if versioned else None))
+            # 同じプラグインの使えるフォルダを、無くなったフォルダの順番で読む。後の順番のままだと、間にある別のプラグインの
+            # 同じ名前の skill に付け替わる
+            order += [r for r in roots if r[0] == plugin and there[r[1]]]
+        for plugin, path in dict.fromkeys(order):
+            folders, names = self.usable_plugins.setdefault(plugin, ([], set()))
+            folders.append(path)
             if not (path / "skills").is_dir():
                 continue
             for name, d in self.skill_dirs(path / "skills").items():
+                names.add(name)
                 if name in items:
                     self.note("kept", f"skills: {plugin} の {name} は同じ名前があるので配らない")
                 else:
                     items[name] = d
+        self.warn_missing()
         return items
+
+    def warn_missing(self):
+        """フォルダの無いプラグインを、初めて見つけた回だけ知らせる。台帳に控え、フォルダが戻ったら控えを消す。"""
+        told, now = self.state.get("missing_plugins", {}), {}
+        for plugin, path, _ in self.missing_plugins:
+            now[sign(str(path))] = plugin
+            if sign(str(path)) not in told:
+                self.note("warnings", f"skills: プラグイン {plugin} のフォルダが無いので、その分を配れない: {path}")
+        if now:
+            self.state["missing_plugins"] = now
+        else:
+            self.state.pop("missing_plugins", None)
 
     def apply_skills(self, tool, spec, items):
         base, mine, todo = self.home / spec["dir"], self.ledger("skills", tool), self.ledger("skills_todo", tool)
@@ -590,11 +628,32 @@ class Convert:
         if there == source or source in there.parents:      # 正本の中にリンクを作り、次の回にそれを正本として読んでしまう
             self.note("kept", f"skills/{tool}: 配る先の ~/{spec['dir']} が正本の ~/.claude/skills の中を指すので配らない")
             return
-        # 台帳に書くのも比べるのも、伏せた形で行う。伏せた所の違いも分かるよう、伏せたときはハッシュを添える
-        sign = lambda x: x if x is None or mask(x) == x else f"{mask(x)} {digest(x)}"
+        # 台帳に書くのも比べるのも、伏せた形 (sign) で行う
+        own = {n for n, d in items.items() if d.parent == source}       # 自作の skill。下で絞る前に控える
         if spec.get("plugins_only"):
-            items = {n: d for n, d in items.items() if d.parent != source}
-        for name in sorted(set(mine) | set(items) | set(todo)):
+            items = {n: d for n, d in items.items() if n not in own}
+
+        def from_missing(name):
+            """フォルダの無いプラグインから前に配り、いまは同じプラグインのほかのフォルダからも取れない skill か。"""
+            # 前の回が書いた直後に止まっていると、いまのリンクは mine でなく todo と同じになる。どちらでもなければ両方を見る
+            link, known = base / name, [x for x in (mine.get(name), todo.get(name)) if x]
+            now = sign(os.readlink(link)) if link.is_symlink() else None
+            for was in [now] if now in known else known:
+                for plugin, path, versions in self.missing_plugins:
+                    folders, names = self.usable_plugins.get(plugin, ((), ()))
+                    if name in names:
+                        continue
+                    if was == sign(str(path / "skills" / name)):    # 伏せた台帳とも、ハッシュまで比べる
+                        return True
+                    if versions and was.startswith(str(versions) + os.sep) and \
+                            not any(was.startswith(str(f) + os.sep) for f in folders):
+                        return True
+            return False
+
+        # 消さずに残す分。ほかのプラグインの同じ名前では置き換えない (自作の skill だけが優先。自作を直接読む Hermes では、
+        # リンクを残すと同じ名前が 2 つになり、どちらも読み込めないので外す)
+        held = {n for n in set(mine) | set(todo) if from_missing(n) and n not in own}
+        for name in sorted((set(mine) | set(items) | set(todo)) - held):
             link, label = base / name, f"skills/{tool}: {name}"
             target = str(items[name]) if name in items else None
             want = sign(target)
@@ -632,7 +691,7 @@ class Convert:
                 mine[name] = todo.pop(name)
             self.note(what, label)
         if "listed_in" in spec:
-            self.list_skill_dir(tool, spec, bool(items))
+            self.list_skill_dir(tool, spec, bool(items or held))
 
     def list_skill_dir(self, tool, spec, wanted):
         """skill の置き場所を、ツールの設定の並びの末尾に 1 件足す。配る skill が無くなれば、足した 1 件だけを外す。"""
@@ -968,6 +1027,8 @@ def main():
         for k in ("added", "updated", "removed", "kept"):
             for line in report[k]:
                 print(f"  {k}: {line}")
+    for line in report["warnings"]:     # 失敗ではないので、終了コードは変えない
+        print(f"WARN: agent_convert: {line}", file=sys.stderr)
     for line in report["errors"]:
         print(f"agent_convert: {line}", file=sys.stderr)
     return 1 if report["errors"] else 0

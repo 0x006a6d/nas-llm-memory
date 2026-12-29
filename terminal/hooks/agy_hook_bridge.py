@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agy (Antigravity CLI) のフックから、Claude Code 用のフックをそのまま動かす橋渡し。
 
-agy の hooks.json には、この 1 本だけを PreToolUse・PreInvocation・Stop に登録する。
+agy の hooks.json には、この 1 本だけを PreToolUse・PreInvocation・Stop・SessionStart・PostToolUse に登録する。
 橋渡しは Claude Code の設定 (~/.claude/settings.json) と有効なプラグインの hooks を毎回読み、
 同じイベントに登録されているフックを Claude Code と同じ入力で動かして、
 結果を agy の書式に直して返す。Claude Code 側にフックを足せば agy にも効くので、
@@ -25,6 +25,13 @@ agy の hooks.json には、この 1 本だけを PreToolUse・PreInvocation・S
 動かさないフック: type が command でないもの、if 条件が Bash の全部・先頭・完全一致の形でないもの、async: true のもの
 (asyncRewake も同じ)、shell が bash 以外のもの (理由は claude_hooks の説明)。同じイベントのフックは Claude Code と同じく同時に動かす。
 
+ペインの状態: Claude Code の設定に agent-state-hook (~/dotfiles/bin) の登録があれば、引数の claude を agy に替えて動かし、
+tmux のペインの状態を書く。TMUX_PANE を渡すのはこのときだけ。SessionStart、PreInvocation の 1 回目 (UserPromptSubmit)、
+PreToolUse、PostToolUse、Stop で書く。SessionStart と PostToolUse は、状態を書くためだけに登録する。Stop は、どのフックも
+続けさせなかったときだけ書く。フックが拒否した発言では作業中と書くが、agy が直後に Stop を送るので待ちに戻る (実測)。
+子の会話と、Claude Code の中から起動されたとき (CLAUDECODE がある) は書かない。agy に承認と終了のイベントは無いので、承認待ちは作業中のままになり、
+agy を終えても状態のファイルは残る。agy 1.6.4 の既定の起動と --no-server では、フックに起動したペインの番号が届く (実測)。
+
 agy は終了コード 2 では止まらない (0 で JSON を返す決まり) ので、この橋渡しは常に 0 で終わる。
 橋渡し自身が失敗したときは止めない (agy 1.5.25 の利用者フックと同じ fail-open)。ただし、動かすフックを選ぶ処理の
 失敗では、止めるフックがあったかもしれないので、道具を止める。
@@ -45,6 +52,11 @@ agy の設定フォルダ (~/.gemini/config) がある端末でだけ、hooks.js
   - 登録より前から動いている agy の会話への反映 (agy が設定を読む時機による。登録の後に始めた会話では動く)
   - フックが調べた後で、道具が開くまでの間にファイルやリンクが差し替わること (Claude Code でも同じ)
   - ツール前フックの continue: false でターンを終わらせること (agy に答えが無い。道具を動かさない所まで)
+  - ペインの持ち主の見分け。Claude Code の中から起動されたかを CLAUDECODE の有無だけで決める。Codex か agy の中から
+    別のエージェント (agy・codex exec) を起動すると、親のペインの状態を子が上書きする。tmux のサーバーを Claude Code の
+    中から起動すると、全部のペインに CLAUDECODE が渡り、どのペインの状態も書かない (Codex の橋渡しも同じ)
+  - Stop のフックの途中で中断されたときの、待ちの状態。Stop の状態はフックの答えの後に書くので、書かれない
+    (agy に中断のイベントは無い)
 
 前提 (agy 1.5.25 の実測と更新履歴):
   - フックの見張り役の子は、見張り役より後に終わる。親の無くなったプロセスは init (systemd・launchd) が
@@ -59,8 +71,9 @@ agy の設定フォルダ (~/.gemini/config) がある端末でだけ、hooks.js
 環境変数:
   AGY_BRIDGE_SETTINGS  読む設定ファイル (既定 ~/.claude/settings.json)
   AGY_BRIDGE_SKIP      動かさないフックのコマンドに一致する正規表現
-                       (既定 agent-state-hook: Claude Code のペインの状態を書くフック)
-                       指定すると既定の式と置き換わる。codex プラグイン (codex@openai-codex) のフックは、
+                       (既定 agent-state-hook: ペインの状態を書くフック。ほかのフックと一緒には動かさず、下の
+                       「ペインの状態」のとおり別に動かす)。指定すると既定の式と置き換わり、
+                       agent-state-hook に一致する式なら、状態も書かない。codex プラグイン (codex@openai-codex) のフックは、
                        この式とは別にプラグインの名前で除くので、何を指定しても動かさない (SKIP_PLUGINS)
 """
 import codecs
@@ -86,6 +99,8 @@ HOME =os.path.expanduser("~")
 CACHE_DIR = os.path.join(HOME, ".cache", "agy-hook-bridge")
 # agy のイベント -> Claude Code のイベント
 EVENTS = {"PreToolUse": "PreToolUse", "PreInvocation": "UserPromptSubmit", "Stop": "Stop"}
+STATE_ONLY = ("SessionStart", "PostToolUse")    # ペインの状態を書くためだけに受けるイベント。Claude Code のフックは動かさない
+STATE_EVENTS = dict(EVENTS, **{e: e for e in STATE_ONLY})
 TOOL_EVENTS = ("PreToolUse", "PostToolUse")     # matcher と if 条件を見るイベント
 DEFAULT_TIMEOUT = 600    # timeout を書いていないフックの制限時間 (Claude Code の既定と同じ。実際は全体の持ち時間で切れる)
 HOOK_TIMEOUT = 90        # agy の hooks.json に書く、この橋渡しの制限時間 (秒)
@@ -993,6 +1008,104 @@ def claude_hooks(event, tool, project_dir="", tool_input=None, groups=None, matc
     return out
 
 
+# ペインの状態を書くフック (agent-state-hook)。Claude Code の設定にある登録からスクリプトの場所を取り、書き手の名前だけを
+# 替えて動かす。ほかのフックと違って TMUX_PANE を渡す。Codex と agy の橋渡しが使う (Hermes は、フックが常駐の gateway の
+# 中で動いて TMUX_PANE が渡らないので、使わない)
+STATE_BUDGET = 5        # 設定を読んで状態を書き終えるまでの上限 (秒)
+UNDO_GRACE = 2          # 状態を戻す前に、先の書き込みの終わりを上限より長く待つ時間 (秒)
+STATE_TIMEOUT = 10     # 状態を書くためだけに登録するイベントの制限時間 (秒)
+
+
+def state_command(name):
+    """状態を書くコマンド。Claude Code の設定に「…/agent-state-hook claude」の登録が 1 つも無ければ None。
+
+    どのイベントの登録でもよい (Stop には直接の登録が無く、stop_chain.sh が呼んでいることがある)。
+    利用者が AGY_BRIDGE_SKIP で決めた式に一致すれば None (既定の式は、状態のフックをほかと分けるためだけに使う)。
+    """
+    status, conf = within(SETTINGS_BUDGET, reread, read_settings)
+    if status != "ok" or not isinstance(conf, dict) or conf.get("disableAllHooks") is True:
+        return None
+    events, own = conf.get("hooks"), os.environ.get("AGY_BRIDGE_SKIP")
+    skip = skip_pattern() if own else None
+    for groups in events.values() if isinstance(events, dict) else ():
+        for g in groups if isinstance(groups, list) else ():
+            handlers = g.get("hooks") if isinstance(g, dict) else None
+            for h in handlers if isinstance(handlers, list) else ():
+                cmd = h.get("command") if isinstance(h, dict) and h.get("type") == "command" else None
+                if not isinstance(cmd, str):
+                    continue
+                args = h.get("args")
+                try:
+                    words = [cmd] + args if isinstance(args, list) else shlex.split(cmd)
+                except ValueError:
+                    continue
+                if len(words) != 2 or words[1] != "claude" or os.path.basename(words[0]) != "agent-state-hook":
+                    continue
+                # 読めない式のときは、skip_pattern が既定の式を返す (利用者の式ではない)
+                if own and skip.pattern == own and skipped(skip, words if isinstance(args, list) else [cmd],
+                                                           time.monotonic() + MATCH_TOTAL):     # claude_hooks と同じ照合
+                    return None
+                if isinstance(args, list):
+                    return [cmd, name]
+                last = re.search(r"""(?<=\s)(["']?)claude\1\s*\Z""", cmd)
+                if last:        # $HOME などはシェルが展開するので、名前だけを替える
+                    return cmd[:last.start()] + name
+    return None
+
+
+def start_state(name, body, limit=STATE_BUDGET):
+    """状態を書くフックを裏で始め、終わりを待つ関数を返す。待つのは、始めてから limit 秒 (+ 引数の秒数) まで。
+    その関数は、書く処理がもう動いていなければ True を返す。
+
+    失敗と時間切れは、ほかのフックの結果に影響しない。残ったものは kill_leftovers が終わらせる。
+    """
+    pane, until = os.environ.get("TMUX_PANE"), time.monotonic() + limit
+    # TMUX_PANE が無いのは、tmux の外か、常駐サーバーの中。CLAUDECODE があるのは、Claude Code の中から起動されたときで、
+    # 引き継いだ TMUX_PANE は Claude Code のペイン。どちらも何も起こさない (この判定の限界は、冒頭の「対応の外」)
+    if not pane or os.environ.get("CLAUDECODE"):
+        return lambda extra=0: True
+
+    def work():
+        try:
+            cmd = state_command(name)
+            if cmd:
+                run_hook(cmd, limit, body, "", "", until, {"TMUX_PANE": pane})
+        except Exception:
+            pass
+
+    t = threading.Thread(target=work, daemon=True)
+    try:
+        t.start()
+    except RuntimeError:
+        return lambda extra=0: True
+
+    def wait(extra=0):
+        t.join(max(until - time.monotonic() + extra, 0))
+        return not t.is_alive()
+    return wait
+
+
+def with_state(name, body, answer, blocks, limit=STATE_BUDGET, undo=None):
+    """answer() の答えを返し、あわせて状態を書く。body は状態のフックに渡す入力 (書かないなら None)。
+
+    状態は、ほかのフックと同時に書く。Stop だけは答えが出た後で、止める答え (blocks) なら書かない。
+    undo は、止める答えのときに後から書く入力 (書いた状態を戻す)。先の書き込みが終わってから書き、終わらなければ書かない。
+    """
+    last = body is not None and body["hook_event_name"] == "Stop"
+    wait = start_state(name, body, limit) if body is not None and not last else None
+    out = {}
+    try:
+        out = answer()
+        return out
+    finally:
+        if last and not blocks(out):
+            wait = start_state(name, body, limit)
+        if wait and undo and blocks(out):       # 時間切れの書き込みが打ち切られるまで、少し長く待つ
+            wait = start_state(name, undo, limit) if wait(UNDO_GRACE) else None
+        if wait:
+            wait()
+
+
 STARTED = []     # 起動したフック。答えを出して終わるとき、終わっていないものを終わらせる
 FINISHED = set() # そのうち、期限の内に普通に終わったもの (残した裏の処理には手を出さない)
 START_LOCK = threading.Lock()
@@ -1109,7 +1222,7 @@ def run_hook(cmd, timeout, payload, cwd, project_dir="", deadline=None, plugin_e
     if deadline <= started:
         return None
     env = dict(os.environ)
-    env.pop("TMUX_PANE", None)      # Claude Code のペインの状態を agy が書き換えないように
+    env.pop("TMUX_PANE", None)      # フックの中からペインの状態を書かせない (書くのは start_state だけ。plugin_env で渡す)
     # フックのコマンドが $CLAUDE_PROJECT_DIR を使うことがある。ほかの会話から引き継いだ値は使わない
     env.pop("CLAUDE_PROJECT_DIR", None)
     if project_dir:
@@ -1711,7 +1824,26 @@ def project_dir_of(agy):
 
 
 def handle(agy):
+    return with_state("agy", state_body(agy), lambda: answer(agy), lambda out: out.get("decision") == "continue")
+
+
+def state_body(agy):
+    """ペインの状態のフックに渡す入力。状態を変えない呼び出しなら None。"""
+    event = STATE_EVENTS.get(agy.get("hookEventName"))
+    # 子の会話は、親のペインの状態を変えない。PreInvocation は、発言の直後の 1 回目だけが利用者の発言に当たる
+    if not event or agy.get("parentConversationId") or (
+            event == "UserPromptSubmit" and agy.get("invocationNum", 0) != 0):
+        return None
+    body = {"hook_event_name": event, "session_id": agy.get("conversationId") or ""}
+    if event == "UserPromptSubmit" and isinstance(agy.get("lastUserInput"), str):
+        body["prompt"] = agy["lastUserInput"]
+    return body
+
+
+def answer(agy):
     event = agy.get("hookEventName")
+    if event in STATE_ONLY:
+        return {}           # 状態を書くためだけに受ける。決まりに無い項目は返さない
     if event not in EVENTS:
         return {"decision": "allow"}
     if event == "PreInvocation" and agy.get("invocationNum", 0) != 0:
@@ -1870,15 +2002,16 @@ HOOK_NAME = "claude-code-hooks"
 
 
 def bridge_entry(script):
-    """agy の hooks.json に置く、この橋渡しの項目 (PreToolUse は全部の道具、PreInvocation、Stop)。"""
-    def handler():
+    """agy の hooks.json に置く、この橋渡しの項目 (PreToolUse・PostToolUse は全部の道具、SessionStart、PreInvocation、Stop)。"""
+    def handler(timeout=HOOK_TIMEOUT):
         # いまこの登録を動かしている Python (動くことが分かっているもの) を、絶対パスで書く。
         # agy の PATH に、同じ python3 があるとは限らない
         python = sys.executable if sys.executable and os.path.isabs(sys.executable) else "python3"
         return {"type": "command", "command": shlex.quote(python) + " " + shlex.quote(str(script)),
-                "timeout": HOOK_TIMEOUT}
+                "timeout": timeout}
     return {"PreToolUse": [{"matcher": "*", "hooks": [handler()]}], "PreInvocation": [handler()],
-            "Stop": [handler()]}
+            "Stop": [handler()], "SessionStart": [handler(STATE_TIMEOUT)],
+            "PostToolUse": [{"matcher": "*", "hooks": [handler(STATE_TIMEOUT)]}]}
 
 
 def register(agy_config_dir=None, script=None):
@@ -2004,8 +2137,8 @@ def main():
         agy = {}
     try:
         result = handle(agy)
-    except Exception:           # PreInvocation の答えは、決まりに無い項目があると全部捨てられる
-        result = {} if agy.get("hookEventName") == "PreInvocation" else {"decision": "allow"}
+    except Exception:           # PreInvocation などの答えは、決まりに無い項目があると全部捨てられる
+        result = {} if agy.get("hookEventName") in ("PreInvocation",) + STATE_ONLY else {"decision": "allow"}
     # 標準出力の文字コードに左右されないよう、ASCII だけの JSON で返す
     try:
         text = json.dumps(result, allow_nan=False)

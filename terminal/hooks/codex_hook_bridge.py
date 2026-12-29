@@ -20,15 +20,29 @@ hooks を毎回読み、同じイベントに登録されているフックを C
 hooks-manifest.json で claude 向けだけにしたフックも、Claude Code の設定に入っていれば動かす。Claude Code と同じ
 フックを全部動かすのが目的なので、意図した動き (agy・Hermes の橋渡しも同じ)。
 
+ペインの状態: Claude Code の設定に agent-state-hook (~/dotfiles/bin) の登録があれば、引数の claude を codex に替えて動かし、
+tmux のペインの状態を書く。上の 4 つのほか、SessionStart・SessionEnd・PermissionRequest・SubagentStop・Interrupt を、
+状態を書くためだけに受ける。Interrupt (利用者の中断) は Stop として渡し、待ちに戻す。Stop は、どのフックも続けさせなかったときだけ書く。UserPromptSubmit は先に作業中と書き、フックが拒否したら
+待ちに戻す。Claude Code の中から起動されたとき (CLAUDECODE がある) は書かない。子エージェントの印 (agent_id) はそのまま渡す。
+フックに TMUX_PANE が無ければ書かない。Codex を --no-daemon なしで起動すると、フックは共有の常駐サーバーの中で動くので、
+ペインの番号が渡らず、書かれない。
+
 対応の外:
-  - SessionStart・SessionEnd。Claude Code 側に登録されているのは会話の収集と設定の取り込みで、Codex の分は sender.py が
-    行っている (両方動かすと、同じ会話を 2 回集める)
+  - 別に書かれた状態のフックのうち、config.toml の [hooks] に書いたものと、「スクリプト codex」の 2 語でない形のもの。
+    見つけられないので、橋渡しと両方が状態を書く
+  - Claude Code 側の SessionStart・SessionEnd・PermissionRequest・SubagentStop のフック (状態のフックを除く)。SessionStart と
+    SessionEnd に登録されているのは会話の収集と設定の取り込みで、Codex の分は sender.py が行っている (両方動かすと、
+    同じ会話を 2 回集める)
   - 子エージェントへの依頼の文 (利用者の発言ではないので、UserPromptSubmit のフックを動かさない)
   - exec_command の workdir (Codex はフックに渡さない。相対パスは会話の作業フォルダを基準に見る)
   - 会話の記録に無い道具 (Web 検索など) の呼び出し
 
 登録: agent_convert.py が register() を呼ぶ。~/.codex がある端末でだけ、hooks.json の各イベントの末尾に
 この橋渡しを足す。ほかの項目には触れず、順番も変えない (Codex は、信頼の記録を並びの番号で持つ)。
+別に書かれた「…/agent-state-hook codex」の項目が hooks.json に 1 つでも残っている間は、二重に書かないよう、橋渡しは状態を
+書かない。外すのは、利用者が python3 codex_hook_bridge.py --replace-state-entries を動かしたときだけ。登録済みの橋渡しが状態を
+書く版で、いま書けると確かめられなければ外さない。外すと後ろの項目の番号が変わるので、Codex の /hooks で信頼し直すまで、
+橋渡しも動かない。
 設定リポジトリの hooks-manifest.json に codex 向けの項目が残っている間は、同じフックが hooks.json の項目と
 この橋渡しの両方から 2 回動く。hooks_apply.py がその項目を書き直すと並びが変わり、信頼し直しも要る。
 そのため agent_convert.py は、manifest から codex 向けの項目が無くなり、hooks_apply.py が書いた項目が hooks.json からも
@@ -41,6 +55,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -50,6 +65,12 @@ from pathlib import Path
 import agy_hook_bridge as base
 
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop")
+# ペインの状態を書くためだけに受けるイベントと、その制限時間 (秒)。SessionEnd と Interrupt は、Codex 0.180.0 の上限が 3 秒で、
+# 超えて書くと起動のたびに警告が出る (codex-rs/hooks の session_end.rs と discovery.rs。ほかに上限のあるイベントは無い)
+STATE_ONLY = {"SessionStart": base.STATE_TIMEOUT, "PermissionRequest": base.STATE_TIMEOUT,
+              "SubagentStop": base.STATE_TIMEOUT, "SessionEnd": 3, "Interrupt": 3}
+ASK_TIMEOUT = 20        # 登録済みの橋渡しに --state-events を聞くときの制限時間 (秒)
+SHORT_BUDGET = 2        # SessionEnd と Interrupt で状態を書くのに使える時間 (秒)。橋渡しの起動と終了の分を残す
 HOOK_TIMEOUT = 90       # Codex の hooks.json に書く、この橋渡しの制限時間 (秒)
 DEADLINE_MARGIN = 20    # 打ち切られる前に答えを返すための余裕 (秒)
 SELECT_BUDGET = 35      # 動かすフックを選ぶ (設定とプラグインを読み、照合する) のに使える時間 (秒)
@@ -196,6 +217,30 @@ def read_entries(src, cwd=""):
 
 def handle(data):
     event = data.get("hook_event_name")
+    body, remains = None, True
+    limit = SHORT_BUDGET if event in ("SessionEnd", "Interrupt") else base.STATE_BUDGET
+    if (event in EVENTS or event in STATE_ONLY) and os.environ.get("TMUX_PANE"):
+        # 置き場が応答しなくても、ほかのフックへ進む。時間切れは、読めないときと同じく「残っている」とみなす。
+        # 読むのにかかった分は、状態を書くのに使える時間から引く
+        started = time.monotonic()
+        status, found = base.within(limit, state_entry_remains)
+        remains = status != "ok" or found
+        limit = max(limit - (time.monotonic() - started), 0)
+    if not remains:
+        # 状態のフックが読む項目だけを渡す。値の扱い (compact の後の SessionStart、子エージェント) はフックの側が決める
+        body = {k: data[k] for k in ("hook_event_name", "session_id", "agent_id", "source", "prompt") if data.get(k)}
+        if event == "Interrupt":        # 利用者がターンを中断した。状態のフックはこの名前を知らないので、Stop として渡す
+            body["hook_event_name"] = "Stop"
+    # 発言は、agentctl が受け付けを 10 秒までしか待たないので、ほかのフックを待たずに作業中と書く。Codex 0.180.0 は、
+    # フックが拒否した発言の後に Stop を送らない (実測) ので、拒否したときは、橋渡しが Stop と同じ入力で待ちに戻す
+    undo = None
+    if body and event == "UserPromptSubmit":
+        undo = dict({k: body[k] for k in ("session_id", "agent_id") if k in body}, hook_event_name="Stop")
+    return base.with_state("codex", body, lambda: answer(data, event), lambda out: out.get("decision") == "block",
+                           limit, undo)
+
+
+def answer(data, event):
     # 子エージェントへの依頼は利用者の発言ではなく、子の終わりは会話の終わりではない (Claude Code では SubagentStop)
     if event not in EVENTS or (event in ("UserPromptSubmit", "Stop") and data.get("agent_id")):
         return {}
@@ -395,15 +440,116 @@ def updated(data):
     """hooks.json の中身に、この橋渡しを足した (場所が変わっていれば直した) ものを返す。形が違えば例外。"""
     data = json.loads(json.dumps(data))
     hooks = data.setdefault("hooks", {})
-    for event in EVENTS:
+    timeouts = dict(dict.fromkeys(EVENTS, HOOK_TIMEOUT), **STATE_ONLY)
+    # 足すイベントにも、前に登録したのと同じ置き場のスクリプトを使う
+    known = next((h["command"] for e in timeouts for g in hooks.get(e, []) for h in g["hooks"] if is_ours(h)), "")
+    for event, timeout in timeouts.items():
         groups = hooks.setdefault(event, [])
         ours = [h for g in groups for h in g["hooks"] if is_ours(h)]
         if ours:
             for h in ours:
                 h["command"] = bridge_command(h["command"])
         else:
-            groups.append({"hooks": [{"type": "command", "command": bridge_command(), "timeout": HOOK_TIMEOUT}]})
+            groups.append({"hooks": [{"type": "command", "command": bridge_command(known), "timeout": timeout}]})
     return data
+
+
+def is_state_entry(handler):
+    """別に書かれた、状態のフックを直接動かす項目か。「…/agent-state-hook codex」の形だけ。"""
+    try:
+        words = shlex.split(handler["command"]) if handler.get("type") == "command" else []
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return False
+    return len(words) == 2 and os.path.basename(words[0]) == "agent-state-hook" and words[1] == "codex"
+
+
+def codex_home():
+    """Codex の設定の場所。Codex と同じく、環境変数 CODEX_HOME があればそこ。"""
+    return os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+
+
+def state_entry_remains():
+    """いまの Codex の hooks.json に、別に書かれた状態のフックが 1 つでも残っているか。フックのたびに、1 ファイルだけを読む。
+
+    残っている間は、二重に書かないよう、橋渡しは状態を書かない。読めないときも、残っているものとして扱う。
+    """
+    try:
+        with open(os.path.join(codex_home(), "hooks.json"), encoding="utf-8-sig") as fh:
+            hooks = json.load(fh).get("hooks") or {}
+        return any(is_state_entry(h) for groups in hooks.values() for g in groups for h in g["hooks"])
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+
+
+def why_no_state():
+    """いまの設定と環境で、橋渡しが状態を書けない理由。書けるなら空。フックのたびには確かめない (--state-events だけが使う)。"""
+    if os.environ.get("CLAUDECODE"):
+        return "環境変数 CLAUDECODE があるので、橋渡しは状態を書かない。Claude Code の外のシェルで動かす"
+    command = base.state_command("codex")
+    if command is None:
+        return ("Claude Code の設定に agent-state-hook の登録が無いか読めない、"
+                "または AGY_BRIDGE_SKIP の式が agent-state-hook に一致する")
+    if isinstance(command, list):       # args のある登録は、シェルを通さずに動く
+        script = command[0]
+    else:                               # フックを動かすのと同じシェルに、$HOME などを展開させる
+        try:
+            script = subprocess.run("printf %s " + command[:-len("codex")], shell=True, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=5).stdout
+        except (OSError, ValueError, subprocess.SubprocessError):
+            script = ""
+    # 名前だけなら PATH から探す。相対パスは、フックが動くフォルダで変わるので確かめられない
+    found = shutil.which(script) if script and (os.path.isabs(script) or os.sep not in script) else None
+    if not found or not os.path.isfile(found):
+        return "登録されている agent-state-hook のスクリプトが無いか、実行できない: %s" % (script or command)
+    return ""
+
+
+def state_events():
+    """--state-events の答え。この版が状態を書くイベントと、いまの設定と環境で書けるか (書けなければ理由)。"""
+    why = why_no_state()
+    return {"events": [*EVENTS, *STATE_ONLY], "ready": not why, "why": why}
+
+
+def why_not_replace(data):
+    """別に書かれた状態のフックを外してはいけない理由。外してよければ空。
+
+    登録済みの橋渡しを実際に動かして聞く。--state-events を知らない古い版は {} を返すので、対応した版と区別できる。
+    """
+    commands = {e: [h["command"] for g in data["hooks"].get(e, []) for h in g["hooks"] if is_ours(h)]
+                for e in (*EVENTS, *STATE_ONLY)}
+    missing = [e for e, found in commands.items() if not found]
+    if missing:
+        return "橋渡しが登録されていないイベントがある (%s)。先に登録する" % "・".join(missing)
+    for command in sorted({c for found in commands.values() for c in found}):
+        try:
+            p = subprocess.run(shlex.split(command) + ["--state-events"], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=ASK_TIMEOUT)
+            got = json.loads(p.stdout)
+            events, ready, why = set(got["events"]), got["ready"], got.get("why")
+        except Exception:
+            events, ready, why = set(), False, ""
+        if not events >= set(commands):
+            return "登録済みの橋渡しが、状態を書く版だと確かめられない: %s" % command
+        if ready is not True:
+            return "橋渡しが状態を書けない。%s" % (why or "理由は分からない")
+    return ""
+
+
+def without_state_entries(data):
+    """(別に書かれた状態のフックを外した中身, 外した数) を返す。同じグループに並んだほかの項目は残す。"""
+    data, count = json.loads(json.dumps(data)), 0
+    for groups in (data.get("hooks") or {}).values():
+        for g in list(groups):
+            left =[h for h in g["hooks"] if not is_state_entry(h)]
+            if len(left) == len(g["hooks"]):
+                continue
+            count += len(g["hooks"]) - len(left)
+            g["hooks"] = left
+            if not left:
+                groups.remove(g)
+    return data, count
 
 
 def is_registered(codex_dir):
@@ -427,13 +573,43 @@ def hooks_lock(spool, wait):
 
 
 def register(codex_dir=None, dry_run=False, wait=None):
-    """返り値: "none" (Codex が無い) / "unchanged" / "written" / "skipped" (読めない・書けない・書き換えが重なった)。
+    """この橋渡しを登録する。既にある項目は外さず、並びも変えない。返り値は rewrite と同じ。"""
+    return rewrite(lambda data: updated(data), codex_dir, dry_run, wait)
 
+
+def replace_state_entries(codex_dir=None):
+    """別に書かれた状態のフックを外し、橋渡しに任せる。利用者が引数で明示したときだけ呼ぶ (信頼し直しが要るため)。
+
+    返り値は rewrite と同じで、外してはいけないときは "refused"。
+    """
+    said = {}
+
+    def change(data):
+        said.clear()
+        new, said["gone"] = without_state_entries(data)
+        said["why"] = why_not_replace(data) if said["gone"] else ""
+        return data if said["why"] else new
+
+    got = rewrite(change, codex_dir)
+    if said.get("why"):
+        sys.stderr.write("別に書かれた agent-state-hook の項目を外さない: %s\n" % said["why"])
+        return "refused"
+    if got == "written":
+        sys.stderr.write("%s から、別に書かれた agent-state-hook の項目を %d 件外した (橋渡しが代わりに動かす)。"
+                         "Codex を起動し直し、/hooks で信頼し直す。それまで橋渡しのフックは動かない\n"
+                         % (os.path.join(codex_dir or codex_home(), "hooks.json"), said["gone"]))
+    return got
+
+
+def rewrite(change, codex_dir=None, dry_run=False, wait=None):
+    """hooks.json を change(中身) の結果に書き換える。codex_dir が無ければ codex_home() の中のものを使う。
+
+    返り値: "none" (Codex が無い) / "unchanged" / "written" / "skipped" (読めない・書けない・書き換えが重なった)。
     dry_run では、ロックのファイルも含めて何も作らない。wait はロックを待つ秒数 (None なら取れるまで)。
     """
     from agent_convert import keep_access
     home = os.path.expanduser("~")
-    cfg = codex_dir or os.path.join(home, ".codex")
+    cfg = codex_dir or codex_home()
     if not os.path.isdir(cfg):
         return "none"
     link = os.path.join(cfg, "hooks.json")
@@ -459,7 +635,7 @@ def register(codex_dir=None, dry_run=False, wait=None):
                         data = json.load(fh)
                 except FileNotFoundError:
                     data = {"hooks": {}}
-                new = updated(data)
+                new = change(data)
                 if new == data:
                     return "unchanged"
                 if dry_run:
@@ -473,11 +649,11 @@ def register(codex_dir=None, dry_run=False, wait=None):
                     os.replace(tmp, path)
                     tmp = None
                     return "written"
-                os.unlink(tmp)          # 利用者の書き換えを消さないよう、読み直す
+                os.unlink(tmp)         # 利用者の書き換えを消さないよう、読み直す
                 tmp = None
             return "skipped"
     except Exception as e:
-        sys.stderr.write("WARN: Codex の hooks.json に橋渡しを登録できない: %s (%r)\n" % (path, e))
+        sys.stderr.write("WARN: Codex の hooks.json を書き換えられない: %s (%r)\n" % (path, e))
         return "skipped"
     finally:
         if tmp and os.path.exists(tmp):
@@ -487,6 +663,13 @@ def register(codex_dir=None, dry_run=False, wait=None):
 def main():
     if sys.argv[1:] == ["--register"]:
         print(register())
+        return 0
+    if sys.argv[1:] == ["--replace-state-entries"]:
+        got = replace_state_entries()
+        print(got)
+        return 1 if got in ("refused", "skipped") else 0
+    if sys.argv[1:] == ["--state-events"]:
+        print(json.dumps(state_events()))
         return 0
     try:
         data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))

@@ -215,6 +215,127 @@ class SkillsTest(Case):
         r = self.run_it()
         self.assertEqual((r["errors"], r["removed"]), ([], []))
 
+    def test_plugin_whose_folder_is_missing_is_skipped_alone(self):
+        """一覧にあるのにフォルダが無いプラグインは、その分だけを飛ばす。前に配った分は、戻るまで残す。"""
+        self.skill(self.plugin("gone@m"), "g")
+        self.skill(self.plugin("gone@m"), "both")
+        self.skill(self.plugin("p@m"), "s")
+        folder, moved = self.home / "plugins" / "gone@m", self.home / "moved"
+        folder.rename(moved)
+        r = self.run_it()
+        self.assertEqual([x for x in r["errors"] if x.startswith("skills")], [])
+        self.assertEqual([x for x in r["kept"] if "gone@m" in x],
+                         [f"skills: プラグイン gone@m のフォルダが無いので、その分は配らない: {folder}"])
+        for base in (self.codex, self.agy):
+            self.assertEqual(sorted(p.name for p in base.iterdir()), ["one", "s"])
+        moved.rename(folder)
+        self.run_it()
+        folder.rename(moved)
+        self.skill(self.plugin("z@m"), "both")      # ほかのプラグインの同じ名前では置き換えない
+        for _ in range(2):
+            r = self.run_it()
+            self.assertEqual((r["added"], r["updated"], r["removed"]), ([], [], []))
+            for name in ("g", "both"):
+                self.assertEqual(os.readlink(self.codex / name), str(folder / "skills" / name))
+        own = self.skill(self.config, "both")       # 自作の skill は優先する
+        self.assertEqual(sorted(self.run_it()["updated"]), ["skills/agy: both", "skills/codex: both"])
+        self.assertEqual(os.readlink(self.codex / "both"), str(own))
+        s = self.home / ".claude" / "settings.json"     # 無効にしたのなら、今までどおり外す
+        conf = json.loads(s.read_text())
+        conf["enabledPlugins"]["gone@m"] = False
+        s.write_text(json.dumps(conf))
+        self.assertEqual(sorted(self.run_it()["removed"]), ["skills/agy: g", "skills/codex: g"])
+
+    def test_skills_of_the_former_version_stay_when_the_new_folder_is_missing(self):
+        cache = self.home / ".claude" / "plugins" / "cache" / "m"
+        self.plugin("p@m")
+        self.skill(self.plugin("q@m"), "q")
+        i = self.home / ".claude" / "plugins" / "installed_plugins.json"
+
+        def at(version, name="p"):
+            data = json.loads(i.read_text())
+            data["plugins"]["p@m"][0]["installPath"] = str(cache / name / version)
+            i.write_text(json.dumps(data))
+        old = self.skill(cache / "p" / "1.0" / "skills", "s")
+        at("1.0")
+        self.run_it()
+        at("unknown")
+        r = self.run_it()
+        self.assertEqual((r["removed"], os.readlink(self.codex / "s")), ([], str(old)))
+        at("unknown", "p-other")        # 名前の先頭が同じだけの、別の置き場は残す理由にならない
+        self.assertEqual(sorted(self.run_it()["removed"]), ["skills/agy: s", "skills/codex: s"])
+
+    def test_missing_folder_is_told_once_even_when_quiet(self):
+        """無くなったことを初めて見つけた回だけ、標準エラーに出す。戻ってからまた無くなれば、もう一度出す。"""
+        self.skill(self.plugin("gone@m"), "g")
+        folder, moved = self.home / "plugins" / "gone@m", self.home / "moved"
+
+        def told():
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch.object(sys, "argv", ["x", "--quiet"]), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                    mock.patch.object(agent_convert.Path, "home", return_value=self.home):
+                self.assertEqual(agent_convert.main(), 0)
+            self.assertEqual(out.getvalue(), "")
+            return [x for x in err.getvalue().splitlines() if "gone@m" in x]
+        self.assertEqual(told(), [])
+        for _ in range(2):
+            folder.rename(moved)
+            self.assertEqual(len(self.run_it(dry_run=True)["warnings"]), 1)      # 試しに動かした回は、控えない
+            self.assertEqual(told(), [f"WARN: agent_convert: skills: プラグイン gone@m のフォルダが無いので、その分を配れない: {folder}"])
+            self.assertEqual(told(), [])
+            self.assertEqual(len([x for x in self.run_it()["kept"] if "gone@m" in x]), 1)
+            moved.rename(folder)
+            self.assertEqual(told(), [])
+            self.assertNotIn("missing_plugins", json.loads(self.state.read_text()))
+
+    def test_link_updated_just_before_a_stop_stays_when_the_new_folder_is_gone(self):
+        """リンクを張り替えた直後に止まり、次の回の前に新しいフォルダが無くなった。台帳はまだ前のリンク先を指している。"""
+        self.skill(self.plugin("p@m"), "s")
+        self.run_it()
+        new = self.home / "plugins" / "new"
+        self.skill(new / "skills", "s")
+        i = self.home / ".claude" / "plugins" / "installed_plugins.json"
+        i.write_text(json.dumps({"plugins": {"p@m": [{"scope": "user", "installPath": str(new)}]}}))
+        real = Path.symlink_to
+
+        def stop(path, *a, **kw):
+            real(path, *a, **kw)
+            raise KeyboardInterrupt
+        with mock.patch.object(Path, "symlink_to", stop):
+            self.assertRaises(KeyboardInterrupt, self.run_it)
+        shutil.rmtree(new)
+        for _ in range(2):
+            r = self.run_it()
+            self.assertEqual((r["errors"], [x for x in r["removed"] if "codex" in x]), ([], []))
+            self.assertEqual(os.readlink(self.codex / "s"), str(new / "skills" / "s"))
+        back = self.skill(new / "skills", "s")      # 戻れば、自分の物として扱い続ける
+        self.assertEqual(self.run_it()["errors"], [])
+        self.assertEqual(os.readlink(self.codex / "s"), str(back))
+        i.write_text('{"plugins": {}}')
+        self.assertIn("skills/codex: s", self.run_it()["removed"])
+
+    def test_usable_folder_of_the_same_plugin_takes_over(self):
+        """同じプラグインの版が 2 つ並び、片方だけ無い。使える版にあれば付け替え、使える版から配った分は残さない。"""
+        cache = self.home / ".claude" / "plugins" / "cache" / "m" / "p"
+        self.plugin("p@m")
+        i = self.home / ".claude" / "plugins" / "installed_plugins.json"
+        for name in ("s", "only-old"):
+            self.skill(cache / "1.0" / "skills", name)
+        for name in ("s", "t"):
+            self.skill(cache / "2.0" / "skills", name)
+        i.write_text(json.dumps({"plugins": {"p@m": [
+            {"scope": "user", "installPath": str(cache / v)} for v in ("1.0", "2.0")]}}))
+        self.run_it()
+        self.assertEqual(os.readlink(self.codex / "s"), str(cache / "1.0" / "skills" / "s"))
+        shutil.rmtree(cache / "1.0")
+        r = self.run_it()
+        self.assertEqual((sorted(r["updated"]), r["removed"]), (["skills/agy: s", "skills/codex: s"], []))
+        self.assertEqual(os.readlink(self.codex / "s"), str(cache / "2.0" / "skills" / "s"))
+        self.assertTrue((self.codex / "only-old").is_symlink())
+        shutil.rmtree(cache / "2.0" / "skills" / "t")
+        self.assertEqual(sorted(self.run_it()["removed"]), ["skills/agy: t", "skills/codex: t"])
+        self.assertTrue((self.codex / "only-old").is_symlink())
+
     def test_dead_link_to_the_source_removes_nothing(self):
         """正本のリンクか、途中のフォルダのリンクが切れているのは「置いていない」ではない。"""
         self.skill(self.plugin("p@m"), "s")
@@ -544,6 +665,36 @@ class HermesSkillsTest(Case):
     def disable(self):
         (self.home / ".claude" / "settings.json").write_text('{"enabledPlugins": {}}')
 
+    def test_own_skill_wins_while_the_plugin_folder_is_missing(self):
+        """古い版だけが残る間に、同じ名前の skill を自作した。Hermes は自作を直接読むので、リンクを外す。"""
+        i = self.home / ".claude" / "plugins" / "installed_plugins.json"
+        cache = self.home / ".claude" / "plugins" / "cache" / "m" / "p"
+
+        def at(version):
+            i.write_text(json.dumps({"plugins": {"p@m": [{"scope": "user", "installPath": str(cache / version)}]}}))
+        old = [self.skill(cache / "1.0" / "skills", n) for n in ("s", "t")]
+        at("1.0")
+        self.run_it()
+        at("2.0")       # 一覧だけが新しい版を指し、フォルダはまだ無い
+        self.assertEqual(self.run_it()["removed"], [])
+        self.assertEqual([os.readlink(self.links / d.name) for d in old], [str(d) for d in old])
+        own = self.skill(self.config, "s")
+        for removed in (["skills/hermes: s"], []):
+            r = self.run_it()
+            self.assertEqual((r["errors"], r["removed"]), ([], removed))
+            self.assertFalse(os.path.lexists(self.links / "s"))
+            self.assertEqual(os.readlink(self.links / "t"), str(old[1]))        # 自作の無い名前は残す
+            for base in (self.codex, self.agy):
+                self.assertEqual(os.readlink(base / "s"), str(own))
+        self.assertTrue((old[0] / "SKILL.md").is_file())
+
+    def test_listed_folder_stays_while_the_only_plugin_is_missing(self):
+        self.run_it()
+        shutil.rmtree(self.home / "plugins" / "p@m")
+        r = self.run_it()
+        self.assertEqual((r["removed"], self.dirs()), ([], ["~/.claude/skills", self.MINE]))
+        self.assertTrue((self.links / "s").is_symlink())
+
     def test_missing_hermes_command_means_no_hermes(self):
         """コマンドが PATH にも決まった場所にも無ければ、エラーにせず飛ばす。どちらかにあれば行う。"""
         master = self.home / "claude-config" / "mcp.json"
@@ -784,6 +935,65 @@ class SyncedPluginTest(Case):
         self.assertEqual(json.loads((hermes / "config.yaml").read_text())["skills"]["external_dirs"],
                          ["~/.claude/skills", "~/.claude-spool/convert-skills/hermes"])
 
+    def test_missing_plugin_folder_removes_nothing(self):
+        self.run_it()
+        shutil.rmtree(self.base / "pm")
+        r = self.run_it()
+        self.assertEqual((r["errors"], r["removed"]), ([], []))
+        self.assertEqual(len([x for x in r["kept"] if "pm のフォルダが無い" in x]), 1)
+        self.assertEqual(os.readlink(self.codex / "s"), str(self.s))
+
+    def test_one_of_two_synced_folders_is_missing(self):
+        """置き場所の名前を伏せた台帳でも、消えたフォルダの分だけを見分ける。"""
+        other = self.synced / ("Z-" + self.ID)
+        for name in ("s", "t"):
+            self.skill(other / "pm" / "skills", name)
+        self.skill(self.base / "pm" / "skills", "only-gone")
+        self.manifest(other)
+        self.run_it()
+        self.assertEqual(os.readlink(self.codex / "s"), str(self.s))
+        shutil.rmtree(self.base / "pm")
+        r = self.run_it()
+        self.assertEqual((sorted(r["updated"]), r["removed"]), (["skills/agy: s", "skills/codex: s"], []))
+        self.assertEqual(os.readlink(self.codex / "s"), str(other / "pm" / "skills" / "s"))
+        shutil.rmtree(other / "pm" / "skills" / "t")
+        self.assertEqual(sorted(self.run_it()["removed"]), ["skills/agy: t", "skills/codex: t"])
+        self.assertTrue((self.codex / "only-gone").is_symlink())
+
+    def test_synced_folder_comes_before_another_plugin(self):
+        """端末の p@m が無くなったら、間にある q@m ではなく、同期された p@m に付け替える。次の回も変わらない。"""
+        mine = self.skill(self.plugin("p@m"), "x")
+        other = self.skill(self.plugin("q@m"), "x")
+        synced = self.skill(self.base / "p" / "skills", "x")
+        (self.base / "manifest.json").write_text(json.dumps({"plugins": [
+            {"pluginId": "i", "name": "p", "marketplaceName": "m"}], "appliedListIds": ["i"]}))
+        self.run_it()
+        self.assertEqual(os.readlink(self.codex / "x"), str(mine))
+        shutil.rmtree(self.home / "plugins" / "p@m")
+        self.assertEqual(sorted(self.run_it()["updated"]), ["skills/agy: x", "skills/codex: x"])
+        r = self.run_it()
+        self.assertEqual((r["updated"], os.readlink(self.codex / "x")), ([], str(synced)))
+        shutil.rmtree(self.base / "p" / "skills" / "x")     # 同じプラグインから取れなければ、優先の順に選ぶ
+        self.run_it()
+        self.assertEqual(os.readlink(self.codex / "x"), str(other))
+        own = self.skill(self.config, "x")
+        self.run_it()
+        self.assertEqual(os.readlink(self.codex / "x"), str(own))
+
+    def test_same_name_from_another_marketplace_does_not_take_over(self):
+        def manifest(base, market):
+            (base / "manifest.json").write_text(json.dumps({"plugins": [
+                {"pluginId": "i", "name": "pm", "marketplaceName": market}], "appliedListIds": ["i"]}))
+        other = self.synced / ("Z-" + self.ID)
+        self.skill(other / "pm" / "skills", "s")
+        manifest(self.base, "a")
+        manifest(other, "b")
+        self.run_it()
+        shutil.rmtree(self.base / "pm")
+        r = self.run_it()
+        self.assertEqual((r["updated"], r["removed"]), ([], []))
+        self.assertEqual(os.readlink(self.codex / "s"), str(self.s))
+
     def test_not_applied_is_not_linked(self):
         self.skill(self.base / "other" / "skills", "x")
         self.manifest(names=("pm", "other"))
@@ -810,12 +1020,6 @@ class SyncedPluginTest(Case):
         self.manifest()
         self.run_it()
         (self.base / "manifest.json").write_text("{")
-        self.assertTrue(self.run_it()["errors"])
-        self.assertTrue((self.codex / "s").is_symlink())
-
-    def test_missing_plugin_folder_removes_nothing(self):
-        self.run_it()
-        shutil.rmtree(self.base / "pm")
         self.assertTrue(self.run_it()["errors"])
         self.assertTrue((self.codex / "s").is_symlink())
 
