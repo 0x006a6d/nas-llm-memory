@@ -64,7 +64,8 @@ def parse_transcript(payload: dict, payload_id: int) -> list[dict]:
         payload.get("git_remote_url"), payload.get("project_dir"), device
     )
     rows: list[dict] = []
-    for line in (payload.get("transcript") or "").splitlines():
+    # splitlines() は、発言の中の U+2028 などでも切ってしまう
+    for line in (payload.get("transcript") or "").split("\n"):
         line = line.strip()
         if not line:
             continue

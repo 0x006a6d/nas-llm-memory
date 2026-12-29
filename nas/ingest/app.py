@@ -118,23 +118,46 @@ def _mask_half_key(text: str) -> str:
     return "".join(out) + text[done:]
 
 
-_SENSITIVE_KEYS = {"password", "passwd", "pwd"}
+# 記号を除いた末尾で見る(db_password、AWS_SECRET_ACCESS_KEY、SecretAccessKey なども含む)
+_SENSITIVE_KEYS = ("password", "passwd", "pwd", "authorization", "secretaccesskey")
+
+
+def _sensitive(key: str) -> bool:
+    # 質問文がキーになっているもの(選択肢への回答など)は対象にしない
+    return key[-1:] not in ("?", "\uff1f") and \
+        re.sub(r"[^a-z]", "", key.lower()).endswith(_SENSITIVE_KEYS)
+
+
+def _blank(value: Any) -> Any:
+    """認証情報のキーの値を、形式に関係なく潰す。入れ子の形と、真偽値・null は残す。"""
+    if isinstance(value, list):
+        return [_blank(v) for v in value]
+    if isinstance(value, dict):
+        return {mask_text(k): _blank(v) for k, v in value.items()}
+    return value if value is None or isinstance(value, bool) else "[REDACTED:password-key]"
 
 
 def mask_value(value: Any) -> Any:
-    """JSON構造を再帰的に辿り、全文字列にマスクを適用する。
+    """JSON構造を再帰的に辿り、全文字列(キーも)にマスクを適用する。
 
     正規表現(値の形式ベース)に加え、JSONキーが認証情報を示す場合は値を形式に関係なく潰す。
     """
     if isinstance(value, str):
+        # 文字列の中の JSON(Codex の道具呼び出しの引数など)は、引用符が \\" になっていて
+        # 正規表現に合わないので、開いてかける
+        if value.lstrip()[:1] in ("{", "[") and '"' in value:
+            try:
+                obj = storable(json.loads(value))
+                done = mask_value(obj)
+                return value if done == obj else json.dumps(done, ensure_ascii=False)
+            except (ValueError, RecursionError):
+                pass
         return mask_text(value)
     if isinstance(value, list):
         return [mask_value(v) for v in value]
     if isinstance(value, dict):
         return {
-            k: "[REDACTED:password-key]"
-            if isinstance(v, str) and k.lower() in _SENSITIVE_KEYS
-            else mask_value(v)
+            mask_text(k): _blank(v) if _sensitive(k) else mask_value(v)
             for k, v in value.items()
         }
     return value
@@ -165,17 +188,131 @@ def storable_row(row: dict) -> dict:
     return row if clean == row else mask_value(clean)
 
 
+_KEY_DONE = "[REDACTED:private-key-pem]"
+_KEY_MARK = re.compile(r"-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----")
+# 鍵の1行。行頭の差分の記号・字下げ・行番号と、前後の引用符は許す
+_KEY_LINE = re.compile(
+    r"""([\s>+|"'`-]*(?:\d+[\t:|\u2192 ]\s*)?["'`]?)([A-Za-z0-9+/]+={0,2})((?:["'`,;+)\\\s]|(?<=\\)[nr])*)""")
+_KEY_LONG = re.compile(r"""([\s>+|"'`-]{0,8})([A-Za-z0-9+/]+={0,2})(["'`,;+)\\\s]{0,8})""")     # 折り返しの無い鍵
+_KEY_NOT_TEXT = ("cwd", "gitBranch", "uuid", "parentUuid", "sessionId", "timestamp")
+_KEY_GAP = 200               # 鍵の形でない行がこれだけ続いたら、鍵の途中ではないとみなす
+
+
+class _SplitKey:
+    """別々の文字列に分かれた秘密鍵の本文を潰す。文字列を出てきた順に渡す。
+
+    見出しで終わる行のあと、END が出るまで、鍵の形をした行だけを潰す。ほかの行には
+    触れないので、見出しに触れただけの発言のあとも、間の発言は残る。
+    """
+    def __init__(self):
+        self.open = False        # BEGIN のあとで、END がまだ
+        self.gap = 0
+        self.hit = False         # 本文の行を潰した(続く短い行は、鍵の最後の行)
+
+    def _line(self, line: str) -> str:
+        marks = list(_KEY_MARK.finditer(line)) if "PRIVATE KEY-----" in line else []
+        if marks:
+            rest = re.sub(r"\\+[nr]", "", line[marks[-1].end():].replace(_KEY_DONE, ""))
+            self.gap = 0
+            self.open = marks[-1].group(1) == "BEGIN" and \
+                not re.sub(r"[A-Za-z0-9+/=]{40,}", "", rest).strip(" \t\r\\\"'`,;+)")
+            self.hit = self.open and _KEY_DONE in line
+            return line
+        if _KEY_DONE in line:                     # 1つの鍵が丸ごと潰されている
+            self.open = False
+            return line
+        if not self.open:
+            return line
+        self.gap += 1
+        if self.gap > _KEY_GAP:
+            self.open = False
+            return line
+        # 長い行に _KEY_LINE をかけると、記号の連続で時間が延びる
+        m = (_KEY_LINE if len(line) <= 200 else _KEY_LONG).fullmatch(line)
+        if not m:
+            return line
+        body = m.group(2)
+        mixed = all(re.search(p, body) for p in ("[a-z]", "[A-Z]", "[0-9+/=]"))
+        path = body.startswith("/") and body.count("/") >= 3
+        if len(body) >= 40:
+            if not mixed or (path and not self.hit):
+                return line
+            self.hit, self.gap = True, 0
+        elif self.hit and (mixed or body.endswith("=")):
+            self.hit = False
+        else:
+            return line
+        return m.group(1) + _KEY_DONE + m.group(3)
+
+    def __call__(self, value: Any) -> Any:
+        if isinstance(value, str):
+            if not self.open and "PRIVATE KEY-----" not in value:
+                return value
+            if value.lstrip()[:1] in ("{", "["):
+                try:
+                    obj = storable(json.loads(value))
+                    done = self(obj)
+                    return value if done == obj else json.dumps(done, ensure_ascii=False)
+                except (ValueError, RecursionError):
+                    pass
+            return "\n".join([self._line(x) for x in value.split("\n")])
+        if isinstance(value, list):
+            return [self(v) for v in value]
+        if isinstance(value, dict):
+            return {k: v if k in _KEY_NOT_TEXT else self(v) for k, v in value.items()}
+        return value
+
+
+def mask_jsonl(text: str) -> str:
+    """JSONL の会話記録に、行ごとにマスクをかける。行の数と、行がJSONであることは変えない。
+
+    全体を1つの文字列としてかけると、鍵の見出しなど離れた発言の文字列どうしが対になり、
+    間の発言が全部消える。引用符の並びによっては、行がJSONとして読めなくなる。
+    """
+    out: list[str] = []
+    split_key = _SplitKey()
+    rest: list[str] = []         # JSONでない行の並び。改行をまたぐ値があるので、まとめてかける
+
+    def flush():
+        if rest:
+            out.append(split_key(mask_text("\n".join(rest))))
+            rest.clear()
+
+    for line in text.split("\n"):
+        obj = None
+        if line.lstrip()[:1] in ("{", "["):
+            try:
+                obj = mask_value(storable(json.loads(line)))
+            except (ValueError, RecursionError):      # 壊れた行と、入れ子が深すぎる行
+                pass
+        if obj is None:
+            rest.append(line)
+            continue
+        flush()
+        try:
+            done = json.dumps(split_key(obj), ensure_ascii=False)
+        except (ValueError, RecursionError):
+            rest.append(line)
+            continue
+        # splitlines() で読むパーサが、発言の途中で切らないように
+        out.append(re.sub("[\x85\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", done))
+    flush()
+    return "\n".join(out)
+
+
 def _mask_payload(payload: dict, kind: str, agent: str) -> dict:
     """受信したペイロードにマスクをかける。
 
     Muse の抜粋は Markdown で、本文は引用(行頭 '>')、発言の区切りは行頭の '##' など。
     全体にそのままかけると、改行をまたぐパターンが行頭の記号を潰して区切りを読めなくし、
     次の引用の行にある値は記号に邪魔されて潰れない。抜粋だけは引用を考えてかける。
+    ほかの会話記録は JSONL なので、行ごとにかける。
     """
     text = payload.get("transcript")
-    if agent == "muse" and kind == "transcript" and isinstance(text, str):
+    if kind == "transcript" and isinstance(text, str):
         rest = mask_value({k: v for k, v in payload.items() if k != "transcript"})
-        rest["transcript"] = muse_mask_transcript(text, mask_text)
+        rest["transcript"] = muse_mask_transcript(text, mask_text) if agent == "muse" \
+            else mask_jsonl(text)
         return rest
     return mask_value(payload)
 
