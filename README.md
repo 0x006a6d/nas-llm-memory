@@ -35,7 +35,7 @@
    - ingest が受け付けないファイルは `~/.claude-spool/rejected/` へ移し (理由は `rejected.log`)、残りの送信を続ける。100MB を超える会話は行の区切りで分けて送る
 3. ingest は正規表現 (`ingest/redact_patterns.json`) で API キーや秘密鍵をマスクしてから保存する
 4. 夜間バッチが `claude -p` で生ログから事実を抽出し、検証を通ったものを facts 層に入れ、プロジェクト別の memory index (Markdown) を生成して設定リポジトリに push する
-   - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
+   - 1 回で処理するのは 10,000 ターンまでで、残りは次の回が続きから処理する (後回しの範囲ややり直しがあれば、最大 2,500 ターンの範囲を1つ、上限を超えても処理する)。事実の新旧は、登録した日時ではなく根拠になった会話の日時で決める
    - `batch/config.json` の `engine`・`endpoint`・`roles.verify` で、事実の取り出しだけを OpenAI 互換のローカルのサーバーに回せる。`push` を false にすると、索引を配布せず `batch/index-unpublished/` に置く (項目の説明は `nas/batch/config.example.json`)
    - ユーザーの指示などの決まりは、印を付けた事実として `batch/rule.py` で登録する。要約に通さず、索引の先頭に文面のまま載せる。`index.md` は直接書かない (使い方は `rule.py` の冒頭)
 5. 各端末は Claude Code のセッション開始時と、1時間おきの sender の実行時に git pull で index を受け取る。pull の後には、フックの設定 (hooks_apply.py) とプロジェクトの登録 (routing_apply.py) も適用する。NAS 自身は夜間バッチが同じ clone にコミットするので、定期実行では pull しない (origin がローカルのパスかどうかで見分けるので、NAS では `ssh://` ではなくパスで clone する)。全体の index は `~/.claude/CLAUDE.md` の @import で、プロジェクト別の index は登録したプロジェクトの `AGENTS.md` で注入する
@@ -212,6 +212,7 @@ VM を作り直したとき (アプリのリセットなど) は、鍵・設定�
 2. 送信が済んだら NAS で `nightly.py --init-watermark` を一度実行 (過去分を定常バッチの対象外にする)
 3. 過去分の蒸留は `nightly.py --backfill-distill 2` を夜間に回す (プロジェクト×月チャンク、アクティブ優先、既存事実と矛盾する過去の事実は常に負ける)。`nas/batch/crontab.txt` の `nightly_chain.sh` が毎晩流し、全プロジェクトが完了したら何もしない
 4. **後から端末を追加した場合**: 新端末で backfill-claude.sh → sender 送信後、NAS で `nightly.py --extend-watermark` を実行する (watermark-init を現時点まで進め、投入分を distill 経路へ回す。device 別内訳を表示して確認、backfill 完了済みプロジェクトの turns が混ざる場合は安全側に中止する)
+5. **未処理の会話が溜まった場合**: NAS で `nightly.py --queue-backlog` を実行する。未処理分を小さい範囲に分けて後回しにし、定常バッチは新しい会話を先に読み、1回の上限 (1万件) の残りの枠で古い範囲を読む (枠が残らない回も、範囲を1つは読む)。古い会話の内容は、日付の新しい事実を置き換えない。過去の会話をまとめて送ったあとにも使える (4 は、過去分の処理が完了したプロジェクトが混ざると使えない)
 
 ## 前提
 

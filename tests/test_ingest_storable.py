@@ -33,6 +33,23 @@ class TestStorable(unittest.TestCase):
         self.assertNotIn("hunter2", row["content"])
         self.assertNotIn("\0", row["content"])
 
+    def test_masked_lines_stay_readable_as_json(self):
+        import random
+        rnd = random.Random(385)
+        end = "-----END PRIVATE " + "KEY-----"
+        parts = ['"', "\\", "\n", "\r", "\t", "\u3042", "\x01", "/", " ", "-", ".", "\\n", '\\"', "ab"]
+        for n in range(1500):
+            lead = "".join(rnd.choices(parts, k=rnd.randrange(8)))
+            size = rnd.randrange(19_960, 20_010) if n % 5 == 0 else rnd.randrange(40, 90)
+            body = "Q" * rnd.randrange(3) + "".join(rnd.choices(["A", "\n", "\\n"], [30, 1, 1], k=size))
+            for ascii_ in (True, False):
+                line = json.dumps({"a": lead + body + end}, ensure_ascii=ascii_)
+                out = app_mod.mask_text(line)
+                self.assertIn("[REDACTED:private-key-pem]", out)
+                if n % 5:                    # 上限より長い分の手前は残る(鍵はそこまで長くない)
+                    self.assertNotIn("AAAA", out)
+                json.loads(out)
+
     def test_private_key_sent_in_two_parts_is_masked(self):
         body = "\n".join("Ab3+/" * 12 for _ in range(6))
         head, tail = (f"-----{w} PRIVATE " + "KEY-----" for w in ("BEGIN", "END"))

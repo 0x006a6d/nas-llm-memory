@@ -14,6 +14,7 @@
   --backfill-distill N 過去分をプロジェクト×月チャンクで1晩Nチャンクずつ蒸留(古い月から)
   --extend-watermark   端末追加時のバックフィル後に実行。watermark-initを現時点まで進め、
                        投入済みの過去分を定常バッチではなくbackfill-distillへ回す
+  --queue-backlog      溜まった未処理分を小さい範囲に分けて後回しにし、新しい会話から読む
 
 起案・決裁ワークフロー(専決規程はbatch/config.jsonのroles/ringi、部品はringi.py):
   --trial              第1期試行: 通常runの内側で起案候補モデル(ringi.trial_models)でも
@@ -53,7 +54,7 @@ PROJECT_BUDGET_CHARS = 80_000  # verify 1回あたりのturnsプロンプト上�
 FETCH_LIMIT = 300              # 1クエリで取るturns行数
 CLAUDE_TIMEOUT = 1800          # claude 1呼び出しの上限秒
 MAX_RETRY_ATTEMPTS = 5        # これだけ失敗した範囲は自動ではやり直さない(行は残し、毎回警告する)
-MIN_NEW_TURNS = 1_000          # やり直しが多い回でも、新しいturnsをこの行数は進める
+BACKLOG_TURNS = 2_500          # やり直し・後回しにする1つの範囲の行数
 MAX_TURNS_PER_RUN = 10_000     # 定常バッチ1回で処理するturnsの上限(行数)。
 # 2026-12-07: 端末の送信が3か月止まり、届いた53,306ターンを1回で処理すると取り出しだけで
 # 7〜14時間かかり、1プロジェクトの失敗で全部やり直しになるため、数回に分けて処理する。
@@ -341,6 +342,11 @@ auto memoryの内容はユーザーが意図的に保存した既知の事実の
 """
 
 ORGANIZE_RULE_FRESH = "規則: 矛盾する場合は新しい候補を優先(鮮度優先)。既存と実質同内容なら候補をskip。"
+# やり直し・後回しの範囲用。どちらが新しいかは日付で決める(is_older_than_fact)ので、
+# 食い違う相手を必ず挙げさせる
+ORGANIZE_RULE_LATE = ORGANIZE_RULE_FRESH + (
+    "候補は既存の事実より古い会話のことがある。食い違う既存の事実があれば、"
+    "どちらが新しいかを判断せず、必ずその番号をreplacesに入れる。")
 ORGANIZE_RULE_BACKFILL = (
     "規則: 候補は過去ログのバックフィル由来で、既存の事実より古い情報である。"
     "既存と矛盾する場合は必ず候補をskip(既存優先)。既存と実質同内容もskip。"
@@ -1154,10 +1160,54 @@ def shortlist_facts(key: str, content: str, k: int = ORGANIZE_SHORTLIST_K) -> li
     ) or []
 
 
+def replaced_ids(d: dict) -> list:
+    """判定の replaces を番号の配列にする。文字列や配列で返ることもある。番号に直せなければ例外。"""
+    reps = d.get("replaces")
+    ids = []
+    for r in reps if isinstance(reps, list) else [reps]:
+        if r in (None, "", "null"):
+            continue
+        if type(r) is not int and not (isinstance(r, str) and re.fullmatch(r"[0-9]+", r)):
+            raise RuntimeError(f"replaces が番号でない: {str(reps)[:60]}")
+        ids.append(int(r))
+    return ids
+
+
+def judged_well(allowed: list):
+    """判定の応答が、候補と同数で、action と照合対象の番号が正しいことを確かめる check。
+
+    後から読む範囲で使う。問い直しても直らなければ範囲ごと失敗にして残す。そのまま登録すると
+    古い事実が新しい事実と並び、落とすと読み直す機会が無くなる。
+    """
+    def check(obj):
+        if not isinstance(obj, list) or len(obj) != len(allowed):
+            raise RuntimeError(f"判定の件数が合わない(期待{len(allowed)}件)")
+        for d, allow in zip(obj, allowed):
+            if not isinstance(d, dict) or d.get("action") not in ("insert", "skip", "hosei"):
+                raise RuntimeError(f"判定の形が違う: {str(d)[:80]}")
+            if d["action"] == "insert" and not set(replaced_ids(d)) <= allow:
+                raise RuntimeError(f"replaces が照合対象に無い番号: {str(d['replaces'])[:60]}")
+    return check
+
+
+def settle_late(c: dict, d, allow: set):
+    """後から読む範囲の判定を、日付で確定させる。食い違う既存が1つでも新しければ登録しない。
+
+    決裁が replaces を外して承認しても古い事実が並ばないよう、審査の直後に行う。
+    """
+    if not isinstance(d, dict) or d.get("action") != "insert":
+        return d
+    ids = [r for r in replaced_ids(d) if r in allow]
+    for r in ids:
+        if is_older_than_fact(c, r):
+            return {"action": "skip", "memo": f"既存の事実[{r}]より古い会話のため登録しない"}
+    return {**d, "replaces": ids[0] if ids else None}
+
+
 def _judge_with_shortlist(key: str, cands: list, rule: str, default: dict,
                           prompt: str | None = None, model: str | None = None,
                           notes: list | None = None, label: str = "organize",
-                          judge_all: bool = False):
+                          judge_all: bool = False, late: bool = False):
     """二段照合(追補§2-3): 検索でtop-kに絞り、LLMは判定だけを行う。
 
     返り値: (decisions, allowed, stats) — decisionsは候補と同数・同順、
@@ -1205,21 +1255,24 @@ def _judge_with_shortlist(key: str, cands: list, rule: str, default: dict,
             prompt.format(rule=rule, blocks="\n\n".join(blocks)),
             f"{label}:{key}",
             model=model,
+            check=judged_well([allowed[i] for i in batch]) if late else None,
         )
         prompts += 1
         if not isinstance(sub, list) or len(sub) != len(batch):
             # 形式不一致時の保守側: 通常は全insert(取り逃さない)。
             # バックフィルは全skip(古い事実を既存の検証済み知識に上書きさせない)
+            log(f"  WARN {label} {key}: 判定の件数が合わない({len(batch)}件を"
+                f"{default['action']}にする)")
             sub = [dict(default) for _ in batch]
         for j, i in enumerate(batch):
-            decisions[i] = sub[j]
+            decisions[i] = settle_late(cands[i], sub[j], allowed[i]) if late else sub[j]
 
     avg = sum(len(sl) for sl in shortlists) / len(shortlists) if shortlists else 0.0
     stats = f"shortlist_avg={avg:.1f} empty={len(cands) - len(judged)} prompts={prompts}"
     return decisions, allowed, stats
 
 
-def _judge_flat(key: str, cands: list, rule: str, default: dict):
+def _judge_flat(key: str, cands: list, rule: str, default: dict, late: bool = False):
     """フォールバック(追補§6): 従来のフラット照合。全existingを1プロンプト(40KB切り詰め)。"""
     existing = psql_json(
         f"SELECT json_agg(json_build_object('id', id, 'content', content) ORDER BY id) "
@@ -1235,9 +1288,12 @@ def _judge_flat(key: str, cands: list, rule: str, default: dict):
     decisions = ask_claude_json(
         ORGANIZE_PROMPT_FLAT.format(rule=rule, existing=ex_text, candidates=cand_text),
         f"organize:{key}",
+        check=judged_well(allowed) if late else None,
     )
     if not isinstance(decisions, list) or len(decisions) != len(cands):
         decisions = [dict(default) for _ in cands]
+    if late:
+        decisions = [settle_late(c, d, existing_ids) for c, d in zip(cands, decisions)]
     return decisions, allowed, f"flat existing={len(existing)}"
 
 
@@ -1347,7 +1403,7 @@ def insert_fact(key: str, c: dict, d: dict, allow: set, run_id: int):
 
 
 def organize_and_insert(project: str, candidates: list, run_id: int,
-                        prefer_existing: bool = False) -> tuple[int, int]:
+                        prefer_existing: bool = False, late: bool = False) -> tuple[int, int]:
     """候補を既存factsと突き合わせて挿入。(inserted, dropped)を返す。
 
     照合は二段構成(追補設計書: retrieve-then-judge)。一段目でPGroonga類似検索により
@@ -1356,6 +1412,8 @@ def organize_and_insert(project: str, candidates: list, run_id: int,
     (ハルシネーションid防止が従来のexisting全件より強い)。
     002未適用環境は従来のフラット照合にフォールバックする。
     prefer_existing=True はバックフィル用: 候補は既存より古い情報なので矛盾したら常に負ける。
+    late=True は新しい会話のあとに読む範囲用: 日付で勝ち負けを決め(settle_late)、
+    判定の形が違えば例外にして範囲を残す(judged_well)。
     """
     inserted = dropped = 0
     by_key: dict[str, list] = {}
@@ -1363,13 +1421,14 @@ def organize_and_insert(project: str, candidates: list, run_id: int,
         key = "general" if c["scope"] == "general" else project
         by_key.setdefault(key, []).append(c)
 
-    rule = ORGANIZE_RULE_BACKFILL if prefer_existing else ORGANIZE_RULE_FRESH
-    default = {"action": "skip"} if prefer_existing else {"action": "insert", "replaces": None}
+    rule = ORGANIZE_RULE_BACKFILL if prefer_existing else \
+        ORGANIZE_RULE_LATE if late else ORGANIZE_RULE_FRESH
+    default = {"action": "skip"} if prefer_existing or late else {"action": "insert", "replaces": None}
     for key, cands in by_key.items():
         if pgroonga_ok():
-            decisions, allowed, stats = _judge_with_shortlist(key, cands, rule, default)
+            decisions, allowed, stats = _judge_with_shortlist(key, cands, rule, default, late=late)
         else:
-            decisions, allowed, stats = _judge_flat(key, cands, rule, default)
+            decisions, allowed, stats = _judge_flat(key, cands, rule, default, late=late)
 
         n_new = n_rep = n_skip = n_ext = n_old = 0
         for c, d, allow in zip(cands, decisions, allowed):
@@ -2917,7 +2976,8 @@ def process_remands(run_id: int) -> set:
     return touched
 
 
-def ringi_facts_project(project: str, candidates: list, run_id: int) -> tuple[int, int]:
+def ringi_facts_project(project: str, candidates: list, run_id: int,
+                        late: bool = False) -> tuple[int, int]:
     """起案・決裁ワークフローによるfacts登載(ringi.enabled時のORGANIZE+施行)。
 
     起案(kianの候補)→審査(shinsa。内容不備は補正指示付きで起案者へ差し戻し)→
@@ -2928,7 +2988,8 @@ def ringi_facts_project(project: str, candidates: list, run_id: int) -> tuple[in
     """
     settings = ringi.ringi_settings(BATCH_CONFIG)
     models = {r: ringi.model_for(BATCH_CONFIG, r) for r in ("kian", "shinsa", "kessai")}
-    default = {"action": "insert", "replaces": None}
+    rule = ORGANIZE_RULE_LATE if late else ORGANIZE_RULE_FRESH
+    default = {"action": "skip"} if late else {"action": "insert", "replaces": None}
     inserted = dropped = 0
 
     by_key: dict[str, list] = {}
@@ -2951,9 +3012,9 @@ def ringi_facts_project(project: str, candidates: list, run_id: int) -> tuple[in
             if not idxs:
                 break
             sub_dec, sub_allow, stats = _judge_with_shortlist(
-                key, [active[i] for i in idxs], ORGANIZE_RULE_FRESH, default,
+                key, [active[i] for i in idxs], rule, default,
                 prompt=SHINSA_PROMPT, model=models["shinsa"], label="shinsa",
-                judge_all=True)
+                judge_all=True, late=late)
             for j, i in enumerate(idxs):
                 dec[i] = sub_dec[j] if isinstance(sub_dec[j], dict) else dict(default)
                 allow[i] = sub_allow[j]
@@ -3035,9 +3096,9 @@ def ringi_facts_project(project: str, candidates: list, run_id: int) -> tuple[in
             notes_map = {i: f"決裁差し戻し: {str(r.get('memo') or '')[:200]}"
                          for i, r in zip(pending_k, res) if r.get("action") == "sashimodoshi"}
             sub_dec, sub_allow, stats = _judge_with_shortlist(
-                key, [active[i] for i in sashi], ORGANIZE_RULE_FRESH, default,
+                key, [active[i] for i in sashi], rule, default,
                 prompt=SHINSA_PROMPT, model=models["shinsa"], label="shinsa",
-                judge_all=True, notes=[notes_map[i] for i in sashi])
+                judge_all=True, late=late, notes=[notes_map[i] for i in sashi])
             requeue = []
             for j, i in enumerate(sashi):
                 dec[i] = sub_dec[j] if isinstance(sub_dec[j], dict) else dict(default)
@@ -3076,6 +3137,14 @@ def ringi_facts_project(project: str, candidates: list, run_id: int) -> tuple[in
         log(f"  ringi {key}: 候補{len(cands)} 軽易{len(keii)} 上申{len(joshin)} "
             f"廃案{len(dead)} 未決{len(miketsu_j)}")
     return inserted, dropped
+
+
+def split_ranges(where: str) -> str:
+    """条件に合うturnsを、プロジェクトごとに BACKLOG_TURNS 行ずつの範囲 (lo, hi] に分けるSQL。"""
+    return ("SELECT project_key, min(id) - 1 AS lo, max(id) AS hi, count(*) AS n FROM ("
+            "SELECT id, project_key, (row_number() OVER (PARTITION BY project_key ORDER BY id DESC) "
+            f"- 1) / {BACKLOG_TURNS} AS part FROM turns WHERE {where}) t "
+            "GROUP BY project_key, part")
 
 
 def acquire_lock():
@@ -3275,29 +3344,32 @@ def main(trial: bool = False):
         wm = psql("SELECT coalesce(max(watermark_turn_id),0), coalesce(max(watermark_snapshot_id),0) "
                   f"FROM batch_runs WHERE {WATERMARK_RUNS};").split("|")
         wm_turn, wm_snap = int(wm[0]), int(wm[1])
-        # 前の回までに失敗した範囲。先にやり直す
+        # 1回の量を区切る。残りは次の回が処理位置の続きから拾う。
+        # idには欠番があるので、idの差ではなく実在する行数で数える
+        max_turn = int(psql(
+            f"SELECT coalesce(max(id), {wm_turn}) FROM (SELECT id FROM turns "
+            f"WHERE id > {wm_turn} ORDER BY id LIMIT {MAX_TURNS_PER_RUN}) t;"))
+        n_new = int(psql(f"SELECT count(*) FROM turns WHERE id > {wm_turn} AND id <= {max_turn};"))
+        # やり直す範囲: 前の回までに失敗したものと、--queue-backlog で後回しにした古い会話
+        # (last_error = 'backlog')。失敗したものを先にする。障害による失敗は attempts が 0 の
+        # ままなので、attempts では見分けられない
         retries = psql_json(
             "SELECT json_agg(json_build_object('id', r.id, 'k', project_key, 'tl', turn_lo, "
             "'th', turn_hi, 'sl', snap_lo, 'sh', snap_hi, 'n', (SELECT count(*) FROM turns t "
             "WHERE t.project_key = r.project_key AND t.id > turn_lo AND t.id <= turn_hi)) "
-            "ORDER BY r.id) "
+            "ORDER BY (last_error IS NOT DISTINCT FROM 'backlog'), turn_hi DESC, r.id) "
             f"FROM batch_retry r WHERE attempts < {MAX_RETRY_ATTEMPTS};")
-        # やり直しだけで1回の量を超えないよう、古い順に入る分だけ流す(最初の1つは必ず流す)
+        # 新しい会話を優先し、残りの枠に入る分だけやり直す(最初の1つは、枠が無くても流す)
         # 索引だけのやり直し(0行)は量に響かないので外さない
+        room = MAX_TURNS_PER_RUN - n_new
         sized = [r for r in retries if r["n"]]
-        while len(sized) > 1 and sum(r["n"] for r in sized) > MAX_TURNS_PER_RUN:
+        while len(sized) > 1 and sum(r["n"] for r in sized) > room:
             retries.remove(sized.pop())
         given_up = psql("SELECT string_agg(DISTINCT project_key, ', ') FROM batch_retry "
                         f"WHERE attempts >= {MAX_RETRY_ATTEMPTS};")
         if given_up:
             log(f"WARN: {MAX_RETRY_ATTEMPTS}回失敗し、自動のやり直しから外した範囲がある"
                 f"(batch_retry): {given_up}")
-        # 1回の量を区切る。残りは次の回が処理位置の続きから拾う。やり直しの分も量に数える。
-        # idには欠番があるので、idの差ではなく実在する行数で数える
-        room = max(MIN_NEW_TURNS, MAX_TURNS_PER_RUN - sum(r["n"] for r in retries))
-        max_turn = int(psql(
-            f"SELECT coalesce(max(id), {wm_turn}) FROM (SELECT id FROM turns "
-            f"WHERE id > {wm_turn} ORDER BY id LIMIT {room}) t;"))
         max_snap = int(psql("SELECT coalesce(max(id),0) FROM auto_memory_snapshots;"))
 
         run_id = int(psql(f"INSERT INTO batch_runs (status, notes) VALUES ('running', 'P2') RETURNING id;"))
@@ -3377,8 +3449,9 @@ def main(trial: bool = False):
         )]
         log(f"run {run_id}: turns {wm_turn}->{max_turn}, snapshots {wm_snap}->{max_snap}, projects: {projects}")
 
-        work = [(r["k"], r["tl"], r["th"], r["sl"], r["sh"], r["id"]) for r in retries]
-        work += [(p, wm_turn, max_turn, wm_snap, max_snap, None) for p in projects]
+        # 新しい会話が先。古い会話の候補は、日付の新しい事実を置き換えない(is_older_than_fact)
+        work = [(p, wm_turn, max_turn, wm_snap, max_snap, None) for p in projects]
+        work += [(r["k"], r["tl"], r["th"], r["sl"], r["sh"], r["id"]) for r in retries]
         if retries:
             log(f"  やり直し: {', '.join(r['k'] for r in retries)}")
 
@@ -3420,9 +3493,11 @@ def main(trial: bool = False):
                     retry_sql.append(done_sql)
                     continue
                 if ringi_on:
-                    ins, drp = ringi_facts_project(project, candidates, run_id)
+                    ins, drp = ringi_facts_project(project, candidates, run_id,
+                                                   late=bool(retry_id))
                 else:
-                    ins, drp = organize_and_insert(project, candidates, run_id)
+                    ins, drp = organize_and_insert(project, candidates, run_id,
+                                                   late=bool(retry_id))
                 total_inserted += ins
                 total_dropped += drp
                 touched_keys.add(project)
@@ -3456,10 +3531,26 @@ def main(trial: bool = False):
                     f"{s_lo}, {s_hi}, {inc}, {q(err)}, {run_id});")
 
         for project, t_lo, t_hi, s_lo, s_hi, retry_id, err in ([] if stalled else failures):
+            if retry_id:
+                retry_sql.append(
+                    f"UPDATE batch_retry SET attempts=attempts+{inc}, last_error={q(err)}, "
+                    f"run_id={run_id} WHERE id={retry_id};")
+                continue
+            # 次の回の残りの枠に入るよう、小さい範囲に分ける。auto memory は別の1行にする
             retry_sql.append(
-                f"UPDATE batch_retry SET attempts=attempts+{inc}, last_error={q(err)}, "
-                f"run_id={run_id} WHERE id={retry_id};" if retry_id else
-                retry_row(project, t_lo, t_hi, s_lo, s_hi, err))
+                "INSERT INTO batch_retry (project_key, turn_lo, turn_hi, snap_lo, snap_hi, "
+                f"attempts, last_error, run_id) SELECT project_key, lo, hi, {s_hi}, {s_hi}, "
+                f"{inc}, {q(err)}, {run_id} FROM ("
+                + split_ranges(f"id > {t_lo} AND id <= {t_hi} AND project_key={q(project)}")
+                + ") r ORDER BY hi DESC;")
+            if s_lo < s_hi:
+                # auto memory の無いプロジェクトに空の行を作らない
+                retry_sql.append(
+                    "INSERT INTO batch_retry (project_key, turn_lo, turn_hi, snap_lo, snap_hi, "
+                    f"attempts, last_error, run_id) SELECT {q(project)}, {t_hi}, {t_hi}, {s_lo}, "
+                    f"{s_hi}, {inc}, {q(err)}, {run_id} WHERE EXISTS (SELECT 1 FROM "
+                    f"auto_memory_snapshots WHERE project_key={q(project)} AND id > {s_lo} "
+                    f"AND id <= {s_hi});")
         # 事実は登録できているので、索引だけを次の回に作り直す(空の範囲のやり直しとして残す)
         # この回の途中で rule.py が予約した分は、索引に入っていないことがあるので残す
         index_only = ("turn_lo=turn_hi AND snap_lo=snap_hi AND created_at < "
@@ -3562,6 +3653,11 @@ def extend_watermark(yes: bool = False):
     row = psql("SELECT id, coalesce(watermark_turn_id,0), coalesce(watermark_snapshot_id,0) "
                "FROM batch_runs WHERE status='success' AND notes='watermark-init' "
                "ORDER BY id LIMIT 1;")
+    if int(psql("SELECT count(*) FROM batch_retry WHERE (turn_lo < turn_hi OR snap_lo < snap_hi) "
+                f"AND attempts < {MAX_RETRY_ATTEMPTS};")):
+        print("FAILED: 後で読む範囲(batch_retry)が残っています。同じ会話を2つの経路で読むことに"
+              "なるため中止します。送った過去の会話を後回しにするなら --queue-backlog を使ってください", file=sys.stderr)
+        sys.exit(1)
     if not row:
         print("FAILED: watermark-init がありません。初回は --init-watermark を実行してください",
               file=sys.stderr)
@@ -3620,6 +3716,53 @@ def extend_watermark(yes: bool = False):
          f"WHERE id={init_id};")
     log(f"watermark extended: turns id<={max_t} / snapshots id<={max_s} は"
         f"backfill-distillが蒸留する(cron 05:00)")
+
+
+def queue_backlog(yes: bool = False):
+    """未処理のturnsを「後で読む」に回し、定常バッチの処理位置を現時点まで進める。
+
+    溜まった会話を届いた順に読むと、新しい会話が記憶に入るまで何晩もかかる。未処理分を
+    プロジェクトごとに BACKLOG_TURNS 行ずつの範囲に分けて batch_retry に置き(新しい範囲が先)、
+    定常バッチは新しい会話を読んだ残りの枠で、少しずつ読む。
+
+    - 登録と処理位置の更新は1つのトランザクションで行う。範囲は (lo, hi] で重ならない
+    - auto memory の処理位置は動かさない(次の定常バッチがそのまま読む)
+    - 保存の途中のturnsは、IDが先に決まっているのにまだ見えない。取りこぼさないよう、
+      turns への書き込みが終わるのを待って止めてから、範囲と処理位置を決める
+    """
+    lock = acquire_lock()
+    if lock is None:
+        print("FAILED: nightly/backfillが実行中です。終了後に再実行してください", file=sys.stderr)
+        sys.exit(1)
+    require_schema()
+    wm_t, wm_s = (int(x) for x in psql(
+        "SELECT coalesce(max(watermark_turn_id),0), coalesce(max(watermark_snapshot_id),0) "
+        f"FROM batch_runs WHERE {WATERMARK_RUNS};").split("|"))
+    max_t = int(psql("SELECT coalesce(max(id),0) FROM turns;"))
+    if max_t <= wm_t:
+        print("未処理のturnsはありません")
+        return
+    ranges = split_ranges(f"id > {wm_t}")
+    print(f"処理位置: turns {wm_t} -> {max_t}")
+    print("後で読む範囲(project_key | 範囲の数 | 行数):")
+    print(psql(f"SELECT project_key, count(*), sum(n) FROM ({ranges}) r GROUP BY 1 ORDER BY 3 DESC;"))
+    if not yes:
+        try:
+            ans = input("進めますか? [yes/N] ")
+        except EOFError:  # 非対話実行(stdin無し)は中止扱い
+            ans = ""
+        if ans.strip().lower() != "yes":
+            print("中止しました")
+            return
+    new_t = psql(
+        "BEGIN; SET LOCAL lock_timeout = '60s'; LOCK TABLE turns IN SHARE MODE; "
+        "INSERT INTO batch_retry (project_key, turn_lo, turn_hi, snap_lo, snap_hi, "
+        f"attempts, last_error) SELECT project_key, lo, hi, {wm_s}, {wm_s}, 0, 'backlog' "
+        f"FROM ({ranges}) r ORDER BY hi DESC; "
+        "INSERT INTO batch_runs (status, finished_at, watermark_turn_id, watermark_snapshot_id, notes) "
+        f"SELECT 'success', now(), max(id), {wm_s}, 'backlog-queued' FROM turns "
+        "RETURNING watermark_turn_id; COMMIT;")
+    log(f"backlog queued: turns id {wm_t + 1}..{new_t} は、新しい会話を読んだ残りの枠で読む")
 
 
 def backfill_boundary():
@@ -3816,10 +3959,13 @@ if __name__ == "__main__":
         init_watermark(force="--force" in argv[1:])
     elif argv[0] == "--backfill-distill":
         backfill_main(int(argv[1]) if len(argv) > 1 else 2)
+    elif argv[0] == "--queue-backlog":
+        queue_backlog(yes="--yes" in argv[1:])
     elif argv[0] == "--extend-watermark":
         extend_watermark(yes="--yes" in argv[1:])
     else:
         print("usage: nightly.py [--trial | --init-watermark [--force] "
-              "| --backfill-distill [チャンク数/晩] | --extend-watermark [--yes]]",
+              "| --backfill-distill [チャンク数/晩] | --extend-watermark [--yes] "
+              "| --queue-backlog [--yes]]",
               file=sys.stderr)
         sys.exit(2)

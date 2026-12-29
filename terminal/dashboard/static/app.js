@@ -73,7 +73,8 @@ function budgetSegments() {
 function batchKind(notes) {
   const s = String(notes || "");
   if (s.startsWith("backfill-distill")) return "backfill";
-  if (s.startsWith("skill-scout-init") || s.startsWith("watermark-init")) return "init";
+  if (s.startsWith("skill-scout-init") || s.startsWith("watermark-init") ||
+      s.startsWith("backlog-queued")) return "init";
   if (s.startsWith("skill-scout")) return "skill-scout";
   if (s.startsWith("edges")) return "edges";
   if (s.startsWith("compact")) return "compact";

@@ -2,6 +2,7 @@
 
 実行: python3 -m unittest discover tests
 """
+import json
 import os
 import shutil
 import subprocess
@@ -69,10 +70,90 @@ class TestShorten(unittest.TestCase):
             self.assertEqual(self.mod.shorten_index("a" * 200, 100, None), "a" * 100)
 
 
+class TestQueueBacklog(unittest.TestCase):
+    def run_it(self, wm="100|5", top="9000", yes=True, lock=True):
+        mod = load_nightly({"model": "claude-x"})
+        sqls = []
+
+        def psql(sql):
+            sqls.append(sql)
+            return wm if "watermark_turn_id),0)" in sql else top if "max(id)" in sql else ""
+
+        with mock.patch.object(mod, "acquire_lock", return_value=object() if lock else None), \
+                mock.patch.object(mod, "require_schema"), \
+                mock.patch.object(mod, "psql", side_effect=psql), \
+                mock.patch("builtins.input", side_effect=EOFError), mock.patch("builtins.print"):
+            mod.queue_backlog(yes=yes)
+        return [s for s in sqls if "INSERT" in s]
+
+    def test_ranges_and_position_move_together(self):
+        wrote = self.run_it()
+        self.assertEqual(len(wrote), 1)
+        self.assertTrue(wrote[0].startswith("BEGIN;") and wrote[0].endswith("COMMIT;"))
+        lock = wrote[0].index("LOCK TABLE turns IN SHARE MODE")      # 範囲を決めるより先に止める
+        self.assertLess(lock, wrote[0].index("FROM turns"))
+        self.assertIn("WHERE id > 100)", wrote[0])
+        self.assertIn("SELECT 'success', now(), max(id), 5, 'backlog-queued' FROM turns", wrote[0])
+
+    def test_extend_watermark_stops_while_ranges_remain(self):
+        mod = load_nightly({"model": "claude-x"})
+        with mock.patch.object(mod, "acquire_lock", return_value=object()), \
+                mock.patch.object(mod, "psql", side_effect=lambda s: "2" if "batch_retry" in s else "1|0|0"), \
+                mock.patch("builtins.print"), self.assertRaises(SystemExit):
+            mod.extend_watermark(yes=True)
+
+    def test_nothing_is_written_without_consent_or_work(self):
+        self.assertEqual(self.run_it(yes=False), [])
+        self.assertEqual(self.run_it(top="100"), [])
+        with self.assertRaises(SystemExit):
+            self.run_it(lock=False)
+
+
+class TestLateRange(unittest.TestCase):
+    def judge(self, answers, late, older=()):
+        """判定の応答を順に返し、(結果, 登録したときの判定, 尋ねた文) を返す。"""
+        mod = load_nightly({"model": "claude-x"})
+        c = {"content": "x", "scope": "project", "observed": 5.0}
+        with mock.patch.object(mod, "pgroonga_ok", return_value=True), \
+                mock.patch.object(mod, "shortlist_facts",
+                                  return_value=[{"id": 1, "content": "y"}, {"id": 2, "content": "z"}]), \
+                mock.patch.object(mod, "ask_claude", side_effect=[json.dumps(a) for a in answers]) as ask, \
+                mock.patch.object(mod, "is_older_than_fact", side_effect=lambda c, r: r in older), \
+                mock.patch.object(mod, "insert_fact", return_value=(2, False, 0)) as ins:
+            out = mod.organize_and_insert("p", [c], 1, late=late)
+        return out, ins.call_args and ins.call_args.args[2], ask.call_args.args[0]
+
+    def test_wrong_count_is_asked_again_then_fails(self):
+        ok = [{"action": "insert", "replaces": None}]
+        self.assertEqual(self.judge([[], ok], True)[0], (1, 0))
+        with self.assertRaises(RuntimeError):            # 範囲は batch_retry に残る
+            self.judge([[]] * 20, True)
+        for bad in (None, {"replaces": None}, {"action": "insert", "replaces": 9},
+                    {"action": "insert", "replaces": "番号なし"},
+                    {"action": "insert", "replaces": 1.9}, {"action": "insert", "replaces": True}):
+            with self.subTest(bad):
+                self.assertEqual(self.judge([[bad], ok], True)[0], (1, 0))
+                with self.assertRaises(RuntimeError):
+                    self.judge([[bad]] * 20, True)
+        out, _, asked = self.judge([[]], False)          # 新しい会話は従来どおり登録する
+        self.assertEqual(out, (1, 0))
+        self.assertNotIn("古い会話のことがある", asked)
+
+    def test_dates_decide_even_with_several_conflicts(self):
+        for reps, older, want in (([1, 2], {2}, (0, 1)), ([1, 2], set(), (1, 0)), (1, {1}, (0, 1)),
+                                  ("1", {1}, (0, 1)), ("null", {1}, (1, 0))):
+            with self.subTest((reps, older)):
+                out, d, asked = self.judge([[{"action": "insert", "replaces": reps}]], True, older)
+                self.assertEqual(out, want)
+                self.assertIn("古い会話のことがある", asked)
+                if reps == [1, 2] and not older:
+                    self.assertEqual(d["replaces"], 1)
+
+
 class TestMainRetry(unittest.TestCase):
     """main() を、DBと取り出しを差し替えて1回流す。"""
 
-    def run_main(self, projects, retries, broken, bad_index=(), alive=True):
+    def run_main(self, projects, retries, broken, bad_index=(), alive=True, new=3):
         mod = load_nightly({"model": "claude-x"})
         sqls, fetched, failed = [], [], []
 
@@ -83,12 +164,15 @@ class TestMainRetry(unittest.TestCase):
             if "INSERT INTO batch_runs" in sql:
                 return "9"
             if "count(*)" in sql:
-                return "3"
+                return str(new)
             if "string_agg(DISTINCT project_key" in sql:
                 return ""
             return "200"
 
+        self.json_sqls = []
+
         def psql_json(sql):
+            self.json_sqls.append(sql)
             if "FROM batch_retry" in sql:
                 return retries
             if "FROM facts WHERE created_by" in sql:
@@ -128,30 +212,47 @@ class TestMainRetry(unittest.TestCase):
         last = sqls[-1]
         self.assertTrue(last.startswith("BEGIN;") and last.endswith("COMMIT;"))
         self.assertIn("INSERT INTO batch_retry", last)
-        self.assertIn("('b', 100, 200, 5, 200, 1,", last)
+        self.assertIn("SELECT 'b', 200, 200, 5, 200, 1,", last)
         self.assertIn("status='partial'", last)
         self.assertIn("watermark_turn_id=200", last)
 
-    def test_retry_runs_first_and_is_cleared(self):
+    def test_retry_runs_after_new_turns_and_is_cleared(self):
         old = {"id": 7, "k": "b", "tl": 10, "th": 50, "sl": 0, "sh": 1, "n": 4000}
         sqls, fetched, _ = self.run_main(["a", "b"], [old], set())
-        self.assertEqual(fetched, [("b", 10, 50), ("a", 100, 200), ("b", 100, 200)])
+        self.assertEqual(fetched, [("a", 100, 200), ("b", 100, 200), ("b", 10, 50)])
         self.assertIn("DELETE FROM batch_retry WHERE id=7;", sqls[-1])
         self.assertIn("status='success'", sqls[-1])
-        self.assertTrue(any("LIMIT 6000)" in s for s in sqls))   # やり直しの分だけ新しい量を減らす
+        self.assertTrue(any("LIMIT 10000)" in s for s in sqls))   # やり直しがあっても、新しい量を減らさない
 
     def test_retry_failing_again_keeps_one_row(self):
         old = {"id": 7, "k": "b", "tl": 10, "th": 50, "sl": 0, "sh": 1, "n": 99_999}
         sqls, _, _ = self.run_main(["a"], [old], {"b"})
         self.assertIn("UPDATE batch_retry SET attempts=attempts+1", sqls[-1])
         self.assertNotIn("INSERT INTO batch_retry", sqls[-1])
-        self.assertTrue(any("LIMIT 1000)" in s for s in sqls))
 
     def test_retries_are_capped_per_run(self):
         rows = [{"id": i, "k": f"r{i}", "tl": i, "th": i + 1, "sl": 0, "sh": 0, "n": 6000} for i in (1, 2)]
         sqls, fetched, _ = self.run_main(["a"], rows, set())
-        self.assertEqual([f[0] for f in fetched], ["r1", "a"])
+        self.assertEqual([f[0] for f in fetched], ["a", "r1"])
         self.assertNotIn("id=2;", sqls[-1])
+
+    def test_backlog_gets_the_rest_of_the_room(self):
+        rows = [{"id": i, "k": f"r{i}", "tl": i, "th": i + 1, "sl": 0, "sh": 0, "n": 2500}
+                for i in range(1, 7)]
+        for new, want in ((3, 3), (4000, 2), (10_000, 1)):       # 残りの枠が無くても1つは進める
+            with self.subTest(new):
+                _, fetched, _ = self.run_main(["a"], rows, set(), new=new)
+                self.assertEqual([f[0] for f in fetched],
+                                 ["a"] + [f"r{i}" for i in range(1, want + 1)])
+
+    def test_failed_ranges_come_before_backlog(self):
+        sqls, _, _ = self.run_main(["a"], [], set())
+        self.assertTrue(any("IS NOT DISTINCT FROM 'backlog'), turn_hi DESC" in s for s in self.json_sqls))
+
+    def test_failed_range_is_split_and_memories_get_own_row(self):
+        sqls, _, _ = self.run_main(["a", "b"], [], {"b"})
+        self.assertIn("/ 2500 AS part FROM turns WHERE id > 100 AND id <= 200 AND project_key='b'", sqls[-1])
+        self.assertIn("AND id > 5 AND id <= 200);", sqls[-1])
 
     def test_index_only_rows_survive_the_cap(self):
         rows = [{"id": 1, "k": "a", "tl": 1, "th": 2, "sl": 0, "sh": 0, "n": 9000},
@@ -175,7 +276,7 @@ class TestMainRetry(unittest.TestCase):
         last = sqls[-1]
         self.assertNotIn("attempts=attempts+1", last)
         self.assertIn("UPDATE batch_retry SET attempts=attempts+0", last)
-        self.assertIn("('c', 100, 200, 5, 200, 0,", last)
+        self.assertIn("SELECT 'c', 200, 200, 5, 200, 0,", last)
         self.assertIn("watermark_turn_id=200", last)       # 成功した分があるので先へ進む
 
     def test_partly_registered_project_gets_index(self):

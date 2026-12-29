@@ -91,6 +91,7 @@ _KEY_HEAD = re.compile(
     r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)(?:[A-Za-z0-9+/=\r\n]|\\+[nr]){40,}")
 _KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _KEY_BODY = re.compile(r"[A-Za-z0-9+/=\\\r\n]{40,}")      # 後ろから前へたどるときの形
+_KEY_REACH = 20_000        # たどる長さの上限
 
 
 def _mask_half_key(text: str) -> str:
@@ -101,14 +102,17 @@ def _mask_half_key(text: str) -> str:
     # 長さの2乗で延びる
     out, done = [], 0
     for m in _KEY_END.finditer(text):
-        body = _KEY_BODY.match(text[max(done, m.start() - 20_000):m.start()][::-1])
+        body = _KEY_BODY.match(text[max(done, m.start() - _KEY_REACH):m.start()][::-1])
         if body:
             a = m.start() - body.end()
-            # 行のJSONの中では、手前の「\\n」などの途中で切ると、その行を読めなくなる
-            back = text.rfind("\\", max(done, a - 5), a)
-            a = back if back >= 0 else a
-            esc = re.match(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt/])?", text[a:a + 20])
-            a += esc.end() if esc else 0
+            # たどる長さの上限で止まったときは、行のJSONの「\\n」などの途中のことがある。
+            # 途中で切ると、その行を読めなくなる。上限でなければ、手前は形に合わない文字
+            # (引用符など)なので、そのまま残す
+            if body.end() == _KEY_REACH and text[a - 1] != '"':
+                back = text.rfind("\\", max(done, a - 5), a)
+                a = back if back >= 0 else a
+                esc = re.match(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt/])?", text[a:a + 20])
+                a += esc.end() if esc else 0
             out += [text[done:a], "[REDACTED:private-key-pem]"]
             done = m.start()
     return "".join(out) + text[done:]
