@@ -83,7 +83,35 @@ def mask_text(text: str) -> str:
             return f"{prefix}[REDACTED:{_name}]"
 
         text = rx.sub(_repl, text)
-    return text
+    return _mask_half_key(text)
+
+
+# 前半と後半が別々に届いた秘密鍵。改行は、文字のまま「\\n」と書かれていることもある
+_KEY_HEAD = re.compile(
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----)(?:[A-Za-z0-9+/=\r\n]|\\+[nr]){40,}")
+_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+_KEY_BODY = re.compile(r"[A-Za-z0-9+/=\\\r\n]{40,}")      # 後ろから前へたどるときの形
+
+
+def _mask_half_key(text: str) -> str:
+    if "PRIVATE KEY-----" not in text:
+        return text
+    text = _KEY_HEAD.sub(r"\1[REDACTED:private-key-pem]", text)
+    # 後半は、END から前へたどる。正規表現で前から探すと、長い base64 のたびに時間が
+    # 長さの2乗で延びる
+    out, done = [], 0
+    for m in _KEY_END.finditer(text):
+        body = _KEY_BODY.match(text[max(done, m.start() - 20_000):m.start()][::-1])
+        if body:
+            a = m.start() - body.end()
+            # 行のJSONの中では、手前の「\\n」などの途中で切ると、その行を読めなくなる
+            back = text.rfind("\\", max(done, a - 5), a)
+            a = back if back >= 0 else a
+            esc = re.match(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt/])?", text[a:a + 20])
+            a += esc.end() if esc else 0
+            out += [text[done:a], "[REDACTED:private-key-pem]"]
+            done = m.start()
+    return "".join(out) + text[done:]
 
 
 _SENSITIVE_KEYS = {"password", "passwd", "pwd"}
@@ -106,6 +134,31 @@ def mask_value(value: Any) -> Any:
             for k, v in value.items()
         }
     return value
+
+
+def storable(value: Any) -> Any:
+    """Postgres の text と jsonb に入らない文字(NUL と、対になっていないサロゲート)を除く。
+
+    端末が書き込み中に止まると、会話ファイルに NUL が並ぶことがある。1文字でもあると
+    ペイロードの保存が 500 になり、その会話が全部届かなくなる。
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [storable(v) for v in value]
+    if isinstance(value, dict):
+        return {storable(k): storable(v) for k, v in value.items()}
+    return value
+
+
+def storable_row(row: dict) -> dict:
+    """turns に入れる1行から、DBに入らない文字を除く。
+
+    行のJSONを読むと、\\u0000 と書かれていた文字が NUL に戻る。受信時のマスクはその前に
+    かかっていて、NUL を挟んだ値を潰せていないので、除いたあとにもう一度かける。
+    """
+    clean = storable(row)
+    return row if clean == row else mask_value(clean)
 
 
 def _mask_payload(payload: dict, kind: str, agent: str) -> dict:
@@ -160,6 +213,8 @@ async def ingest(request: Request) -> dict:
         raise HTTPException(status_code=400, detail="invalid json")
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="payload must be an object")
+    # 除外の判定とマスクより先: 値の途中に NUL があると、どちらにも合わなくなる
+    payload = storable(payload)
 
     kind = payload.get("kind", "transcript")
     if kind not in ("transcript", "auto_memory"):
@@ -236,6 +291,7 @@ def _parse_and_insert(conn, kind: str, payload: dict, payload_id: int) -> dict:
         rows = parse(payload, payload_id)
         inserted = 0
         for r in rows:
+            r = storable_row(r)
             cur = conn.execute(
                 """
                 INSERT INTO turns (device, project_key, session_id, message_uuid,

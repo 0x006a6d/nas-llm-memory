@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""SessionEnd/Stop hook — セッションをローカルスプールに書き出す(設計書§3.1)
+"""SessionEnd hook — セッションをローカルスプールに書き出す(設計書§3.1)
+
+--start を付けると SessionStart 用: 会話に「送ってよい」印を置くだけで終わる。
+印のある会話は sender が増えた分を送るので、終了時には書き出さない。
 
 ネットワークアクセスは一切しない。ローカル追記のみ。絶対に失敗させない。
 stdin: Claude Code のhook JSON (session_id, transcript_path, cwd, ...)
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -50,6 +54,65 @@ def spool(payload, name):
     tmp.rename(PENDING / name)  # senderが途中のファイルを送らないようatomicに置く
 
 
+def live_mark(session_id) -> Path:
+    """sender が会話を送ってよいことを示す印のファイル。IDがファイル名に使えなければNone。"""
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", str(session_id or "")):
+        return None
+    return SPOOL / "claude-live" / f"{session_id}.json"
+
+
+def read_mark(mark):
+    """印の中身。無い・壊れている印はNone。"""
+    try:
+        info = json.loads(mark.read_text(encoding="utf-8"))
+        return info if info.get("transcript_path") else None
+    except Exception:
+        return None
+
+
+def start():
+    """SessionStart: 会話に印を置く。
+
+    NAS_MEMORY_DISABLE=1 で一度でも動かした会話には <ID>.off を置き、あとで普通に
+    再開しても、二度と送らない(止めていた間の発言を、確実に送らないため)。
+    """
+    data = json.load(sys.stdin)
+    mark = live_mark(data.get("session_id"))
+    if mark is None:
+        return
+    off = mark.with_suffix(".off")
+    if os.environ.get("NAS_MEMORY_DISABLE") == "1":
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        off.touch()
+        return
+    # 夜間バッチ等の内部claude呼び出しには印を置かない(自己増殖ループ防止)
+    if os.environ.get("CLAUDE_SPOOL_SKIP") == "1":
+        mark.unlink(missing_ok=True)
+        return
+    if exclude is None or off.exists() or not data.get("transcript_path"):
+        return
+    # 会話の属する場所は、最初に始めたフォルダのままにする(再開・圧縮のたびに変えない)
+    info = read_mark(mark)
+    if info is None:
+        cwd = data.get("cwd") or os.getcwd()
+        info = {
+            "project_dir": cwd,
+            "git_remote_url": git_info(["remote", "get-url", "origin"], cwd),
+            "git_branch": git_info(["rev-parse", "--abbrev-ref", "HEAD"], cwd),
+        }
+    elif not info.get("git_remote_url") and info.get("project_dir"):
+        # 前に取れなかった・あとから設定された
+        info["git_remote_url"] = git_info(["remote", "get-url", "origin"], info["project_dir"])
+    info["transcript_path"] = data["transcript_path"]
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mark.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(info, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())     # 端末が急に止まっても、空の印を残さない
+    tmp.rename(mark)
+
+
 def main():
     # 夜間バッチ等の内部claude呼び出しは収集しない(自己増殖ループ防止)
     if os.environ.get("CLAUDE_SPOOL_SKIP") == "1":
@@ -73,7 +136,11 @@ def main():
     # --- transcript本体
     transcript = ""
     tp = data.get("transcript_path")
-    if tp and Path(tp).exists():
+    mark = live_mark(session_id)
+    # 印のある会話は sender が送る。二重に、画像ごと書き出さない
+    if tp and Path(tp).exists() and not (mark and (
+            mark.with_suffix(".off").exists()
+            or (read_mark(mark) or {}).get("transcript_path") == tp)):
         transcript = Path(tp).read_text(errors="replace")
     remote = git_info(["remote", "get-url", "origin"], cwd) if transcript else None
     if transcript and excludes:
@@ -187,7 +254,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        start() if "--start" in sys.argv[1:] else main()
     except Exception as exc:  # hookは絶対に失敗させない
         try:
             SPOOL.mkdir(parents=True, exist_ok=True)

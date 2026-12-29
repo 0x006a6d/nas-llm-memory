@@ -14,6 +14,9 @@ PY=$(find_python) || {
     exit 0
 }
 
+# この会話を sender が送ってよいことの印を置く。印は、裏で起動する sender より先に置く
+"$PY" "$CONFIG_DIR/hooks/spool_write.py" --start >/dev/null 2>&1
+
 ( "$PY" "$CONFIG_DIR/hooks/sync_worker.py" "$CONFIG_DIR" >/dev/null 2>&1 & ) >/dev/null 2>&1
 # 申し送り(messages)の未読をコンテキストへ注入する。ここだけインライン実行:
 # 注入はセッション開始時にしかできない。NAS不達時はcurl --max-timeで数秒内に素通し

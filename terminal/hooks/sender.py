@@ -49,6 +49,9 @@ OPENCODE_MIN_AGE = 300  # 書きかけ応答回避: 最終更新が5分以上前
 OPENCODE_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるmessage行の上限(初回走査の分割)
 AGY_MIN_AGE = 300  # 会話の途中回避: mtimeが5分以上前の会話記録のみ送る
 AGY_CHUNK_BYTES = 8_000_000  # 1ペイロードに含めるstep行の上限
+CLAUDE_CHUNK_BYTES = 8_000_000  # 1ペイロードに含める会話の行の上限(画像を除いた後)
+CLAUDE_WAIT = 3600  # 書きかけの行と閉じていない秘密鍵の続きを待つ時間(最後の更新から)
+CLAUDE_MARK_KEEP = 90 * 86400  # 会話ファイルの無い印を残す時間
 MUSE_MIN_AGE = 60     # 転送の途中回避: mtimeが1分以上前のファイルのみ送る
 MUSE_MAX_BYTES = 8_000_000   # これを超えるファイルは送らない(会話の抜粋は実測で最大 0.5MB)
 MUSE_HOME = "/home/hatch"    # Muse の作業場所(project_key と file_path の基準)
@@ -153,7 +156,7 @@ def _needs_split(f: Path) -> bool:
     """分けて送る大きさか。codex・opencode・agy は作るときに分けてあるので対象外。"""
     # 分けたあとの部分(-p001 等)も対象外
     try:
-        return (not re.match(r"codex-|opencode-|agy-|.+-p\d{3}\.json$", f.name)
+        return (not re.match(r"claude-|codex-|opencode-|agy-|.+-p\d{3}\.json$", f.name)
                 and f.stat().st_size > TRANSCRIPT_CHUNK_BYTES)
     except OSError:
         return False
@@ -221,7 +224,8 @@ def _healthy(opener, url: str, cert: str) -> bool:
 
 def _group(name: str):
     """行の順に届ける必要がある組(分けたClaude Codeの会話・agyの会話)の名前。"""
-    m = re.match(r"(agy-.+)-\d{9}-", name) or re.match(r"(.+)-p\d{3}\.json$", name)
+    m = (re.match(r"(agy-.+)-\d{9}-", name) or re.match(r"(.+)-p\d{3}\.json$", name)
+         or re.match(r"(claude-.+)-\d{12}-\d{12}-[0-9a-f]{12}\.json$", name))
     return m.group(1) if m else None
 
 
@@ -377,6 +381,214 @@ def _git_remote(cwd):
         return out if r.returncode == 0 and out else None
     except Exception:
         return None
+
+
+def _drop_images(value):
+    """画像などの base64 を空にし、元が分かるようにハッシュだけ残す。
+
+    形で見分ける: {"type": "base64", "data": …} と、ツールの結果の控えにある
+    {"base64": …, "type": "image/…" など}。同じ名前でも、ほかの形の値には触れない。
+    """
+    if isinstance(value, list):
+        return [_drop_images(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    key = None
+    if value.get("type") == "base64":
+        key = "data"
+    elif "/" in str(value.get("type") or value.get("media_type") or "") or "filePath" in value:
+        key = "base64"
+    out = {}
+    for k, v in value.items():
+        if k == key and isinstance(v, str):
+            out[k] = ""
+            out[k + "_sha256"] = hashlib.sha256(v.encode("utf-8", "replace")).hexdigest()
+        else:
+            out[k] = _drop_images(v)
+    return out
+
+
+def _claude_line(raw: bytes, excluded) -> str:
+    """会話ファイルの1行を、送る形にする。送らない行は空文字。
+
+    - 発言の行だけを送る(ほかの種類の行は、cwd が無いまま本文を持つことがある)。
+      Claude の作業中に人が打った発言は、attachment の queued_command として残る
+    - 書き込み中に端末が止まると、行の途中や行の全部が NUL になることがあるので除く
+    - JSON として読めない行は、NAS でも読めないので送らない
+    - 会話の途中で除外フォルダへ移ることがあるので、除外は行ごとの cwd でも見る
+    """
+    text = raw.replace(b"\0", b"").decode("utf-8", "replace").strip()
+    if not text:
+        return ""
+    try:
+        obj = json.loads(text)
+        if not isinstance(obj, dict) or excluded(obj.get("cwd")):
+            return ""
+        queued = (obj.get("type") == "attachment" and isinstance(obj.get("attachment"), dict)
+                  and obj["attachment"].get("type") == "queued_command")
+        if obj.get("type") not in ("user", "assistant") and not queued:
+            return ""
+        return json.dumps(_drop_images(obj), ensure_ascii=False) if '"base64"' in text else text
+    except (ValueError, RecursionError):
+        return ""
+
+
+def _claude_chunks(f: Path, start: int, end=None, excluded=lambda cwd: False, live=False):
+    """会話ファイルの start から end バイト目までの行を (開始, 終了, 本文) で返す。
+
+    ファイルは数GBになりうるので、全部は読み込まない。
+    NASは1ペイロードごとに秘密鍵を消すので、BEGINとENDの間では切らない
+    (ENDの無いBEGINだけの文もあるため、待つのは2倍の大きさまで)。
+    live(まだ書かれている会話)では、続きを待つために手前で止める:
+    - 改行の無い最後の行
+    - 末尾で閉じていない秘密鍵の、BEGIN の行から後ろ
+    """
+    with open(f, "rb") as h:
+        h.seek(start)
+        pos, lines, size = start, [], 0
+        key = None                # 閉じていない BEGIN の行の (位置, lines の中の番号)
+        for raw in h:
+            if end is not None and pos + len(raw) > end:
+                break             # 大きさを測ったあとに書かれた行
+            line = _claude_line(raw, excluded)
+            if not raw.endswith(b"\n") and (live or not line):
+                break             # 書きかけの行。次回に送る
+            n = len(line.encode("utf-8", "replace")) + 1
+            if lines and size + n > CLAUDE_CHUNK_BYTES * (2 if key else 1):
+                yield start, pos, "\n".join(lines)
+                start, lines, size, key = pos, [], 0, None
+            if line:
+                marks = _KEY_MARK.findall(line)
+                if marks:
+                    key = (pos, len(lines)) if marks[-1] == "BEGIN" else None
+                lines.append(line)
+                size += n
+            pos += len(raw)
+        if key and live:
+            pos, lines = key[0], lines[:key[1]]
+        if pos > start:
+            yield start, pos, "\n".join(lines)
+
+
+def _tail_hash(f: Path, pos: int) -> str:
+    """送ったところの直前の中身のハッシュ。会話ファイルが書き直されたことに気づくため。"""
+    with open(f, "rb") as h:
+        h.seek(max(0, pos - 4096))
+        return hashlib.sha256(h.read(min(pos, 4096))).hexdigest()
+
+
+def spool_claude():
+    """開いたままの会話も含め、Claude Code の会話の増えた分を pending に置く。
+
+    終了時の hook だけに頼ると、会話を開いたまま端末が止まったときに丸ごと抜ける。
+    対象は、開始時の hook (spool_write.py --start) が claude-live/ に印を置いた会話だけ。
+    印の無い会話(夜間バッチのものなど)と、NAS_MEMORY_DISABLE=1 で一度でも動かした会話
+    (<ID>.off がある)は送らない。
+
+    会話ファイルは追記だけなので、送ったところまでのバイト数を claude-sent.json に残す。
+    別のファイルになった・縮んだ・送ったところの中身が違うときは、先頭から送り直す
+    (重複は DB の UNIQUE(session_id, message_uuid) が除く)。
+    """
+    if exclude is None:
+        return  # 除外判定なしで新規収集経路を動かさない(fail-closed)
+    live = SPOOL / "claude-live"
+    if not live.is_dir():
+        return
+    state_path = SPOOL / "claude-sent.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state = state if isinstance(state, dict) else {}
+    except Exception:
+        state = {}
+    (SPOOL / "pending").mkdir(parents=True, exist_ok=True)
+
+    def save():
+        tmp = state_path.with_name(state_path.name + ".tmp")
+        tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+        tmp.rename(state_path)
+
+    for mark in sorted(live.glob("*.json")):
+        try:
+            _spool_claude_session(mark, state, save)
+        except Exception as exc:  # 1つの会話の失敗で、後ろの会話を止めない
+            try:
+                with open(SPOOL / "hook_errors.log", "a", encoding="utf-8") as log:
+                    log.write(f"{time.strftime('%F %T')} spool_claude {mark.stem}: "
+                              f"{type(exc).__name__}: {exc}\n")
+            except OSError:
+                pass
+
+
+def _spool_claude_session(mark: Path, state: dict, save) -> None:
+    """印1つ分の会話の、増えた分を pending に置く。"""
+    sid = mark.stem
+    info = json.loads(mark.read_text(encoding="utf-8"))
+    f = Path(info["transcript_path"])
+    cwd = info.get("project_dir")
+    remote = info.get("git_remote_url") or (_git_remote(cwd) if cwd else None)
+    # 大きさは、送らない印(.off)を見るより先に測り、そこまでしか読まない。
+    # 測ったあとに収集を止めて再開された会話の、止めたあとの分を送らないため
+    try:
+        st = f.stat()
+    except FileNotFoundError:
+        # 始めただけの会話はまだファイルが無い。古い印だけを片付ける
+        if time.time() - mark.stat().st_mtime > CLAUDE_MARK_KEEP:
+            mark.unlink()
+            if state.pop(sid, None) is not None:
+                save()
+        return
+    if mark.with_suffix(".off").exists():
+        return
+    sent = state.get(sid) or {}
+    start = int(sent.get("pos") or 0)
+    if sent.get("path") != str(f) or st.st_size < start or sent.get("tail") != _tail_hash(f, start):
+        start = 0
+    if st.st_size == start:
+        return
+
+    excludes = exclude.load_entries(CONFIG_DIR / "sync-exclude.txt")
+    device = socket.gethostname()
+
+    def judge(d, url):
+        return exclude.is_excluded(
+            excludes, project_key=exclude.normalize_project_key(url, d, device), project_dir=d)
+
+    if judge(cwd, remote):
+        return
+    seen = {None: False, cwd: False}
+
+    def excluded(d):
+        if d not in seen:
+            seen[d] = judge(d, _git_remote(d) if Path(d).is_dir() else None)
+        return seen[d]
+
+    pending = SPOOL / "pending"
+    is_live = time.time() - st.st_mtime < CLAUDE_WAIT
+    for a, b, text in _claude_chunks(f, start, st.st_size, excluded, is_live):
+        if text:
+            # 決定的event_id: 途中で止まってやり直しても、同じ中身は二重に入らない。
+            # 中身のハッシュは、書き直されたファイルの同じ範囲を再送と間違えないため
+            digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:12]
+            event_id = f"claude-{sid}-{a:012d}-{b:012d}-{digest}"
+            tmp = pending / (event_id + ".json.tmp")
+            body = json.dumps({
+                "device": device,
+                "kind": "transcript",
+                "event_id": event_id,
+                "session_id": sid,
+                "project_dir": cwd,
+                "git_remote_url": remote,
+                "git_branch": info.get("git_branch"),
+                "transcript": text,
+                "captured_at": _iso(time.time()),
+            }, ensure_ascii=False)
+            with open(tmp, "w", encoding="utf-8", errors="replace") as h:
+                h.write(body)
+                h.flush()
+                os.fsync(h.fileno())  # 位置だけ進んで中身が空、を残さない(端末が急に止まったとき)
+            tmp.rename(pending / (event_id + ".json"))
+        state[sid] = {"path": str(f), "pos": b, "tail": _tail_hash(f, b)}
+        save()
 
 
 def spool_codex():
@@ -1366,8 +1578,12 @@ def main():
     except OSError:
         return  # 既に別のsenderが動いている
 
-    # Codex rollout・opencode DB・agy 会話記録・Muse から届いたファイルの走査
+    # Claude Code の会話・Codex rollout・opencode DB・agy 会話記録・Muse から届いたファイルの走査
     # (失敗しても通常送信は続ける)
+    try:
+        spool_claude()
+    except Exception:
+        pass
     try:
         spool_codex()
     except Exception:

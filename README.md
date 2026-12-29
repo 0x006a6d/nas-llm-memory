@@ -8,7 +8,8 @@
 
 ```text
 [各端末 (Mac / WSL2)]
-  SessionEnd hook → ~/.claude-spool/pending/ に JSON 書き出し (ネットワーク不使用)
+  SessionStart hook → ~/.claude-spool/claude-live/ に、送ってよい会話の印を置く
+  sender → 印のある会話の増えた分を ~/.claude-spool/pending/ に書き出す
   sender (SessionStart hook + 1時間おき cron/launchd) → NAS へ POST
   SessionStart hook と sender の定期実行 → ~/claude-config を git pull --ff-only
 
@@ -27,7 +28,9 @@
 
 ## データの流れ
 
-1. Claude Code のセッションが終わると SessionEnd hook がトランスクリプトをローカルスプールに書く。ここではネットワークに触らないので、NAS が落ちていてもセッションは正常終了する
+1. Claude Code のセッションが始まると SessionStart hook が会話に印を置き、sender が1時間おきに、印のある会話の増えた分をローカルスプールに書く。会話を開いたまま端末が止まっても、次に sender が動いたときに続きから送る
+   - 画像などの base64 は送らず、ハッシュだけを残す。サブエージェントの会話は送らない
+   - 印の無い会話 (この仕組みを入れる前に始めたもの) は、これまでどおり終了時に SessionEnd hook が書き出す
 2. sender がスプールの未送信分を ingest API に POST する。at-least-once 送達で、重複は DB 側の `UNIQUE(session_id, message_uuid)` が吸収する
    - ingest が受け付けないファイルは `~/.claude-spool/rejected/` へ移し (理由は `rejected.log`)、残りの送信を続ける。100MB を超える会話は行の区切りで分けて送る
 3. ingest は正規表現 (`ingest/redact_patterns.json`) で API キーや秘密鍵をマスクしてから保存する
@@ -76,7 +79,7 @@
 
 ## 運用して踏んだ罠と対策 (実装済み)
 
-1. 自己増殖ループ。バッチ自身の `claude -p` セッションが SessionEnd hook で収集されてしまう。バッチは `CLAUDE_SPOOL_SKIP=1` を付けて claude を起動し、spool_write.py の冒頭でスキップする
+1. 自己増殖ループ。バッチ自身の `claude -p` セッションが SessionEnd hook で収集されてしまう。バッチは `CLAUDE_SPOOL_SKIP=1` を付けて claude を起動し、spool_write.py は印を置かず、書き出しもしない
 2. 捏造の事実化。ツール無効の `claude -p` はツール実行結果をでっち上げることがある。VERIFY プロンプトで「assistant の主張は `[tool_result]` の裏付けが無い限り verified=false」を強制する
 3. UGOS (UGREEN NAS) のファイル転送制限。rsync/scp/sftp がラッパーでパス制限されるため、転送は `tar | ssh` か `ssh 'cat > file'` で行う
 
@@ -121,7 +124,7 @@ setup.sh は冪等で、skills の symlink、settings.json への hooks マー�
 2. NAS 側 — ingest API も同リストを読み、該当 POST を保存せず捨てる (古い端末や設定ミスからの漏れ止め)。docker-compose が claude-config clone を読み取り専用マウントする (`nas/.env` の `CLAUDE_CONFIG_DIR`)
 3. 配布側 — turns が無いため index も生成されない
 
-一時的にセッション単位で止めるには `NAS_MEMORY_DISABLE=1` を立てて起動する (Claude Code の hook 経路のみ。Codex は hook を使わず sender の走査で収集されるため対象外 — Codex を止めるには sync-exclude.txt に書く)。収集済みデータの事後除外は NAS 上で `python3 /volume2/claude-system/batch/purge.py --project <key>` (件数を表示して確認後、turns / raw_payloads / auto_memory_snapshots / facts / 配布済み index を削除し、purge.log に記録する)。
+一時的にセッション単位で止めるには `NAS_MEMORY_DISABLE=1` を立てて起動する (Claude Code のみ。一度でもこれで動かした会話は、あとで普通に再開しても送らない。ただし `--fork-session` で分けた会話は別の会話として扱う。Codex は hook を使わず sender の走査で収集されるため対象外 — Codex を止めるには sync-exclude.txt に書く)。収集済みデータの事後除外は NAS 上で `python3 /volume2/claude-system/batch/purge.py --project <key>` (件数を表示して確認後、turns / raw_payloads / auto_memory_snapshots / facts / 配布済み index を削除し、purge.log に記録する)。
 
 ## Codex CLI 対応
 

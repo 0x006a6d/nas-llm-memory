@@ -1,6 +1,7 @@
 #!/bin/bash
 # 初回データ移行(追補設計書§1): 過去のClaude Codeトランスクリプトとauto memoryを
-# 定常経路と同じペイロード形式でローカルスプールに書き出す。各端末で一度だけ実行する。
+# 定常経路に載せる。各端末で一度だけ実行する。トランスクリプトは、sender が読む印
+# (~/.claude-spool/claude-live/)を置くだけで、auto memoryはローカルスプールに書き出す。
 #
 # - ネットワークには触らない。送信は通常のsenderに任せる
 # - 再実行しても無害: event_idは内容位置から決定的に生成され、ingest側の
@@ -29,6 +30,7 @@ sys.path.insert(0, os.path.join(os.environ["BACKFILL_CONFIG_DIR"], "hooks"))
 import exclude
 
 SPOOL = Path.home() / ".claude-spool" / "pending"
+LIVE = Path.home() / ".claude-spool" / "claude-live"
 PROJECTS = Path.home() / ".claude" / "projects"
 DEVICE = socket.gethostname()
 EXCLUDES = exclude.load_entries(
@@ -76,23 +78,22 @@ def main():
 
         # --- 過去トランスクリプト
         for jl in sorted(proj_dir.glob("*.jsonl")):
-            try:
-                mtime = jl.stat().st_mtime
-                text = jl.read_text(errors="replace")
-            except Exception:
-                n_skip += 1
-                continue
             # project_keyはディレクトリ名(復元が曖昧)ではなくJSONL内のcwdから解決する(§1)
             cwd = session_id = None
-            for line in text.splitlines():
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                cwd = cwd or obj.get("cwd")
-                session_id = session_id or obj.get("sessionId")
-                if cwd and session_id:
-                    break
+            try:
+                with open(jl, encoding="utf-8", errors="replace") as h:
+                    for line in h:       # 数GBになりうるので、分かったところで読むのをやめる
+                        try:
+                            obj = json.loads(line)
+                            cwd = cwd or obj.get("cwd")
+                            session_id = session_id or obj.get("sessionId")
+                        except Exception:
+                            continue
+                        if cwd and session_id:
+                            break
+            except OSError:
+                n_skip += 1
+                continue
             if not cwd and not session_id:
                 n_skip += 1  # パース可能な行が無い
                 continue
@@ -107,21 +108,19 @@ def main():
                     munged_dir=proj_dir.name if not cwd else None):
                 n_skip += 1
                 continue
-            eid = event_id("transcript", jl, mtime)
-            spool({
-                "device": DEVICE,
-                "kind": "transcript",
-                "agent": "claude-code",
-                "event_id": eid,
-                "session_id": session_id or jl.stem,
-                "project_dir": cwd,
-                "git_remote_url": remote,
-                "git_branch": None,
-                "transcript": text,
-                "client_version": None,
-                "captured_at": iso(time.time()),
-                "backfill": True,
-            }, f"{eid}.json")
+            # 印だけを置く。中身は sender が、画像を除き、分けて送る(sender.py spool_claude)。
+            # 送らないと決めた会話(.off)と、もう印のある会話には触れない
+            mark = LIVE / f"{jl.stem}.json"
+            if mark.exists() or mark.with_suffix(".off").exists():
+                n_skip += 1
+                continue
+            LIVE.mkdir(parents=True, exist_ok=True)
+            tmp = mark.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "transcript_path": str(jl), "project_dir": cwd,
+                "git_remote_url": remote, "git_branch": None,
+            }, ensure_ascii=False), encoding="utf-8")
+            tmp.rename(mark)
             n_t += 1
 
         # --- auto memory
