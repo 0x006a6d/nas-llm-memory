@@ -455,6 +455,35 @@ SHORTEN_PROMPT = """次のindex(markdown)は{size}文字あり、上限の{limit
 
 # ---------------------------------------------------------------- パイプライン
 
+DEVICES_NOTE = """
+
+## 端末の節
+「## 環境・ビルド等の恒常事実」の下は、次の見出しに分ける。見出しは一字も変えず、この順で1回ずつ使う。
+{headings}
+### 共通
+- 端末の見出しの下に書いたことは、その端末にだけ配られる。1台だけに当てはまる事実をここに書く
+- 2台以上で使う事実は「### 共通」に書く(道具やサービスの性質、アカウントや名義、全端末から使う手順など)。
+  特定の端末で分かった事実でも、ほかの端末で同じことが起きるものは共通に書く
+- 置き場所は、今の索引でどこにあるかではなく、内容で決める。1行に両方が混ざっていれば2行に分ける。
+  例: 複数の端末で使う道具(Codex など)の出力の癖や引数の注意は共通、その道具のパスや版は端末の見出しの下
+- 端末ごとのファイルへの案内(「### 端末ごとの環境」)は書かない。プログラムが足す
+"""
+
+# これまで NAS の claude は、CLAUDE.md から今の索引の全文も読んで書いていた。分けた後は NAS の節しか
+# 入らない。今の索引が見えないと1から書き直して端末の節が大きく縮む(2026-12-29 の試作: CLAUDE.md
+# 無しで固有名541個のうち140個が消え、下の文で全文を渡すと 0個と7個)。そのためプロンプトで渡す。
+CURRENT_INDEX_NOTE = """
+
+## 今の索引(これを土台にして書き直す)
+- 事実リストに裏付けがある行は残す。固有名詞・パス・コマンド・数値・括弧の中の補足を省かず、文面もできるだけ変えない
+- 変えるのは次のときだけ: 新しい日付の事実と食い違う / 事実リストのどれにも裏付けが無い(取り下げられた) /
+  足すべき新しい事実がある / 上限の文字数を超える
+- 上限の文字数に余裕があるのに、行を削ったり要約したりしない
+
+{index}
+"""
+
+
 def log(msg: str):
     print(msg, flush=True)
 
@@ -597,7 +626,9 @@ def known_index() -> str:
     渡さないと、会話に読み込まれた索引の文をそのまま新しい事実として拾う(実測 90件中32件)。
     """
     try:
-        return index_path("general").read_text(encoding="utf-8")
+        text = read_index("general")
+        # 会話には案内の行も出てくるので、それも知っている文として渡す
+        return text + ("\n" + device_guide([d["tag"] for d in DEVICES]) if DEVICES else "")
     except OSError as exc:
         log(f"  WARN 索引を読めないため索引なしで取り出す: {exc}")
         return ""
@@ -1468,6 +1499,174 @@ def index_path(project_key: str) -> Path:
     return REPO_DIR / "memory" / dir_name / "index.md"
 
 
+# ---------------------------------------------------------------- 端末ごとの節
+# general の索引は、端末ごとの環境の節を memory/general/devices/<tag>.md に分けて配る。
+# どの端末も全端末分を毎回読んでいたのをやめ、共通の索引と自分の端末のファイルだけを読ませる(O-384)。
+DEVICE_GUIDE = "### 端末ごとの環境(自分の端末の分は別に読み込み済み。ほかの端末を触る前に、その端末のファイルを読む)"
+_GUIDE_BLOCK = re.compile(re.escape(DEVICE_GUIDE) + r"\n((?:- .*/devices/[a-z0-9-]+\.md(?:\n|$))*)\n?")
+
+
+def parse_devices(value) -> list:
+    """config.json の devices。使えない項目は警告して除く(その端末の節は共通の索引に残る)。"""
+    out = []
+    for d in value if isinstance(value, list) else []:
+        if (isinstance(d, dict) and isinstance(d.get("tag"), str)
+                and re.fullmatch(r"[a-z0-9-]+", d["tag"])
+                and str(d.get("name") or "").strip() not in ("", "共通") and isinstance(d.get("hosts"), list)
+                and d["tag"] not in [o["tag"] for o in out]
+                and " ".join(str(d["name"]).split()) not in [o["name"] for o in out]):    # 見出しで見分けるため
+            # 改行が混ざると、案内の行と hosts の行を読み戻せなくなる
+            out.append({"tag": d["tag"], "name": " ".join(str(d["name"]).split()),
+                        "hosts": [" ".join(str(h).split()) for h in d["hosts"]],
+                        "access": " ".join(str(d.get("access") or "").split())})
+        else:
+            print(f"WARN: config.json の devices に使えない項目がある: {d!r}", file=sys.stderr)
+    return out
+
+
+DEVICES = parse_devices(BATCH_CONFIG.get("devices"))
+
+
+def devices_note() -> str:
+    """索引を書くモデルに渡す、端末の節の決まり。"""
+    return DEVICES_NOTE.format(headings="\n".join(f"### {d['name']}" for d in DEVICES))
+
+
+def current_index_note() -> str:
+    """索引を書くモデルに渡す、今の索引のうちモデルが書いた部分(ENRICH_PROMPT の節)。
+
+    前半の決まりは除く。いまの決まりは別に渡すし、取り下げた決まりを見せると書き戻しかねない。
+    """
+    if not index_path("general").is_file():
+        return ""
+    now = read_index("general")
+    m = re.search(r"(?m)^## (?:現在の焦点|環境・ビルド|直近の決定事項|未検証)", now)
+    return CURRENT_INDEX_NOTE.format(index=now[m.start():]) if m else ""
+
+
+def device_guide(tags) -> str:
+    """共通の索引に残す、端末ごとのファイルへの案内。"""
+    return DEVICE_GUIDE + "\n" + "".join(
+        f"- {d['name']}(#{d['tag']}): " + (f"{d['access']}、" if d["access"] else "")
+        + f"~/claude-config/memory/general/devices/{d['tag']}.md\n"
+        for d in DEVICES if d["tag"] in tags)
+
+
+def _sections(body: str) -> list:
+    """見出し(# から ###)ごとに分ける。コードの中の # で始まる行は見出しと数えない。"""
+    parts, fence = [""], None
+    for line in body.splitlines(keepends=True):
+        mark = re.match(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}(?!.*`)|~{3,})", line)
+        if fence:
+            if mark and mark.group(1).startswith(fence) and not line[mark.end():].strip():
+                fence = None
+        elif mark:
+            fence = mark.group(1)
+        elif re.match(r"#{1,3} ", line):
+            parts.append("")
+        parts[-1] += line
+    if fence:       # 閉じ忘れ。以降の見出しを見分けられず、全端末向けの節まで1台のファイルに入ってしまう
+        log("  WARN: index のコードの囲みが閉じていないため、端末ごとに分けない")
+        return [body]
+    return [p for p in parts if p]
+
+
+def split_devices(body: str) -> tuple:
+    """general の索引を (共通の索引, {tag: その端末の節}) に分ける。文面は変えない。
+
+    分けるのは「環境」の節の中だけ。「未検証」などほかの節にある端末の見出しを分けると、
+    端末のファイルでは確かめた事実と見分けられなくなる。
+    見出しで見分けられない節は共通の索引に残る(どの端末にも届くので、失われない)。
+    """
+    body = _GUIDE_BLOCK.sub("", body)      # モデルが今の索引から写した案内。残すと二重になる
+    names = sorted(DEVICES, key=lambda d: -len(d["name"]))    # 「Mac」が「Mac mini」を取らないよう長い順
+    common, found, at, env = [], {}, None, False
+    for part in _sections(body):
+        if not part.startswith("### "):
+            env = part.startswith("## 環境")
+        tag = next((d["tag"] for d in names
+                    if re.match(r"### " + re.escape(d["name"]) + r"\s*(?:[(\uff08].*)?(?:\n|$)", part)),
+                   None) if env else None
+        if tag is None:
+            common.append(part)
+            continue
+        if at is None:
+            at = len(common)
+        found[tag] = (found[tag] + "\n" if tag in found else "") + part.rstrip() + "\n"
+    if not found:
+        return body, {}
+    # 節が無い端末も、接続先は残す
+    common.insert(at, device_guide([d["tag"] for d in DEVICES]) + "\n")
+    return "".join(common), found
+
+
+def merge_devices(common: str, found: dict) -> str:
+    """split_devices の逆。案内の行を、端末の節に戻す。"""
+    def back(m):
+        tags = re.findall(r"/devices/([a-z0-9-]+)\.md$", m.group(1), re.M)
+        return "".join(found[t].rstrip() + "\n\n" for t in tags if found.get(t))
+    return _GUIDE_BLOCK.sub(back, common, count=1)
+
+
+def device_dir(project_key: str) -> Path:
+    return index_path(project_key).parent / "devices"
+
+
+def index_files(project_key: str) -> list:
+    """そのkeyの索引として書き出したファイル(端末ごとのファイルを含む)。"""
+    files = [index_path(project_key)]
+    if project_key == "general":
+        files += sorted(device_dir(project_key).glob("*.md"))
+    return [p for p in files if p.is_file()]
+
+
+def read_devices(project_key: str) -> dict:
+    """配布済みの {tag: 端末の節}。"""
+    return {p.stem: re.sub(r"\A<!-- hosts:.*-->\n", "", p.read_text(encoding="utf-8"))
+            for p in index_files(project_key) if p.parent.name == "devices"}
+
+
+def read_index(project_key: str) -> str:
+    """配布済みの索引。端末ごとのファイルに分けた節も、元の位置に戻して返す。"""
+    common = index_path(project_key).read_text(encoding="utf-8")
+    if project_key != "general":
+        return common
+    return merge_devices(common, read_devices(project_key))
+
+
+def render_index(project_key: str, body: str) -> dict:
+    """索引を書き出すときの {パス: 中身}。general は端末の節を1台1ファイルに分ける。
+
+    節が無い端末のファイルも hosts の行だけで作る。ファイルが無いと、その端末は自分の分が
+    分からないものとして全端末分を読んでしまう。
+    """
+    if project_key != "general" or not DEVICES:
+        return {index_path(project_key): body}
+    common, found = split_devices(body)
+    files = {index_path(project_key): common}
+    for d in DEVICES:
+        files[device_dir(project_key) / f"{d['tag']}.md"] = \
+            f"<!-- hosts: {', '.join(d['hosts'])} -->\n{found.get(d['tag'], '')}"
+        if d["tag"] not in found:
+            log(f"  WARN: index general に端末の節が無い: {d['name']}")
+    return files
+
+
+def write_index(project_key: str, body: str) -> bool:
+    """索引を書き出す。書き換えたらTrue、すべて同じならFalse。"""
+    files = render_index(project_key, body)
+    current = {p: p.read_text(encoding="utf-8") for p in index_files(project_key)}
+    if files == current:
+        return False
+    for p in current:
+        if p not in files:
+            p.unlink()
+    for p, text in files.items():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return True
+
+
 def fetch_rules(project_key: str) -> list:
     """印の付いた決まりを、索引に載せる順で返す。"""
     return psql_json(
@@ -1555,11 +1754,16 @@ def build_index_body(project_key: str, model: str | None = None):
     # 決まりの分を先に取り、残りをLLMがまとめる索引に使う
     max_chars = INDEX_GENERAL_MAX_CHARS - len(header) - len(rules) - len(title) - 8
     max_bytes = INDEX_MAX_BYTES - len(rules.encode("utf-8"))
+    by_device = project_key == "general" and bool(DEVICES)
+    if by_device:               # 分けたときに足す案内の分も、上限の中に収める
+        max_chars -= len(device_guide([d["tag"] for d in DEVICES])) + 1
     md = ask_claude(
         ENRICH_PROMPT.format(title=title, max_lines=INDEX_MAX_LINES,
                              limit=(f"{max_chars}文字" if project_key == "general"
                                     else f"{max_bytes}バイト(UTF-8)"), facts=facts_text)
-        + (RULES_NOTE.format(rules=rules) if rules else ""),
+        + (devices_note() if by_device else "")
+        + (RULES_NOTE.format(rules=rules) if rules else "")
+        + (current_index_note() if by_device else ""),
         f"enrich:{project_key}",
         model=model,
     ).strip() if facts else f"# {title}"
@@ -1591,9 +1795,7 @@ def enrich(project_key: str) -> int:
     if built is None:
         return 0
     body, n_lines = built
-    out_path = index_path(project_key)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(body, encoding="utf-8")
+    write_index(project_key, body)
     return n_lines
 
 
@@ -2237,9 +2439,13 @@ def enrich_ringi(key: str, run_id: int) -> int:
         return 0
     body, n_lines = built
     out_path = index_path(key)
-    old = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
+    old = read_index(key) if out_path.exists() else ""
+    if key == "general":        # 分けて書いて読み戻した形にそろえ、並びや空行の違いを差分に出さない
+        body = merge_devices(*split_devices(body))
     if body == old:
-        log(f"  index {key}: 変更なし(起案不要)")
+        # 本文が同じでも、端末の一覧(hosts・access・端末の増減)が変わればファイルは変わる
+        same = not write_index(key, body)
+        log(f"  index {key}: " + ("変更なし(起案不要)" if same else "端末の一覧だけ更新(起案不要)"))
         return n_lines
     old_lines = old.splitlines()
     diff_lines = list(difflib.unified_diff(old_lines, body.splitlines(),
@@ -2278,6 +2484,7 @@ def enrich_ringi(key: str, run_id: int) -> int:
             record_draft(did, _actor("kessai", models["kessai"]), "hiketsu", run_id,
                          memo=memo)
             log(f"  ringi doc {doc_no} (index {key}): 否決・現行維持 ({memo})")
+            write_index(key, old)      # 本文は現行のまま、端末の一覧の変更だけを反映する
             return 0
         advance_draft(did, "pending_decision", "kessai_ok")
         record_draft(did, _actor("kessai", models["kessai"]), "kessai_ok", run_id,
@@ -2286,8 +2493,7 @@ def enrich_ringi(key: str, run_id: int) -> int:
         advance_draft(did, "pending_review", "shinsa_ok")
         record_draft(did, _actor("shinsa", models["shinsa"]), "shinsa_ok", run_id,
                      memo="既決factsの機械的帰結につき専決")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(body, encoding="utf-8")
+    write_index(key, body)
     advance_draft(did, "approved", "shiko")
     record_draft(did, "system", "shiko", run_id, memo=f"index {n_lines}行を配布")
     log(f"  ringi doc {doc_no} (index {key}): "
@@ -3181,10 +3387,14 @@ def withhold_index(keys: list):
         path = index_path(key)
         if not path.is_file():
             continue
-        dest = UNPUBLISHED_DIR / path.parent.name / path.name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(path.read_bytes())
+        shutil.rmtree(UNPUBLISHED_DIR / path.parent.name / "devices", ignore_errors=True)
+        for src in index_files(key):
+            dest = UNPUBLISHED_DIR / path.parent.name / src.relative_to(path.parent)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
         rel.append(str(path.relative_to(REPO_DIR)))
+        if key == "general":    # 今回消した端末のファイルも戻すので、フォルダごと指定する
+            rel.append(str(device_dir(key).relative_to(REPO_DIR)))
     if not rel:
         return
     subprocess.run(["git", "-C", str(REPO_DIR), "reset", "-q", "--"] + rel,
@@ -3274,15 +3484,17 @@ def publish(touched_keys: set, run_id: int, label: str, ringi_on: bool = False,
     withheld = withheld_keys(touched_keys) if PUBLISH_PUSH else []
     for key in sorted(touched_keys) + withheld:
         path = index_path(key)
-        before = path.read_bytes() if path.is_file() else None
+        before = {p: p.read_bytes() for p in index_files(key)}
         try:
             n = enrich_ringi(key, run_id) if ringi_on else enrich(key)
         except Exception as exc:
             # 書きかけの索引をほかのkeyと一緒に配らない。途中まで起票した伺いも残さない
-            if before is not None:
-                path.write_bytes(before)
-            else:
-                path.unlink(missing_ok=True)
+            for p in index_files(key):
+                if p not in before:
+                    p.unlink()
+            for p, data in before.items():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
             if ringi_on:
                 try:
                     drop_index_drafts(key, run_id)

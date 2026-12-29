@@ -10,6 +10,8 @@ Codexには@import構文が無いため、マーカーで区切った管理セ�
   切り捨てるため(1.5.25で実測)、`## `見出しの境目で分ける
 - Hermes Agent: ~/.hermes/SOUL.md の管理セクションに memory/general/index.md を展開する。
   作業フォルダに関係なく毎回読まれるのはこのファイルだけ。長いと途中が省かれるので警告する
+- 端末ごとの環境: memory/general/devices/<tag>.md のうち自分の端末の分だけを、上の3つには
+  索引の中の案内の次に入れて、Claude Code には ~/.claude/CLAUDE.md の @import の行として渡す
 - プロジェクト(§3.2): 登録済みプロジェクトの AGENTS.md の管理セクションに
   memory/<key>/index.md を展開する。Codex と Claude Code(2.1.281以降。CLAUDE.md が
   無いとき)が同じファイルを直接読む。記憶がコミットに混ざらないよう .git/info/exclude で
@@ -23,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +50,90 @@ def _section(text: str) -> str:
     return f"{BEGIN}\n{text.strip().replace('<!-- nas-memory:', '<!-- nas-memory ')}\n{END}"
 
 
+_HOSTS = re.compile(r"\A<!-- hosts:(.*)-->\n")
+
+
+def _host(name: str) -> str:
+    """hostname を比べる形にする。macOS は .local が付いたり消えたりする。"""
+    return name.strip().split(".")[0].casefold()
+
+
+def device_files(config_dir) -> list:
+    """この端末が読む端末ごとのファイル。
+
+    どれが自分の分か分からない端末では全部を返す(情報が欠けるより、長い方がよい)。
+    """
+    files = sorted((Path(config_dir) / "memory" / "general" / "devices").glob("*.md"))
+    hosts = {f: m.group(1).split(",") for f in files if (m := _HOSTS.match(f.read_text(encoding="utf-8")))}
+    # まず名前の全体で、無ければ最初の「.」までで照合する
+    for form in (lambda h: h.strip().casefold(), _host):
+        me = form(socket.gethostname())
+        own = [f for f, names in hosts.items() if me and me in map(form, names)]
+        if own:
+            return own
+    return files
+
+
+def global_index_text(config_dir):
+    """general の索引に、この端末の環境を足した本文。索引が無ければ None。
+
+    分ける前と同じ場所(端末ごとの環境の案内の次)に入れる。末尾に足すと、agy 向けに2つへ
+    分けるときの片方が長くなり、上限を超えやすい。
+    """
+    index = Path(config_dir) / "memory" / "general" / "index.md"
+    if not index.exists():
+        return None
+    text = index.read_text(encoding="utf-8")
+    parts = [_HOSTS.sub("", f.read_text(encoding="utf-8")).strip() for f in device_files(config_dir)]
+    parts = [p for p in parts if p]
+    if not parts:
+        return text
+    own = "\n\n".join(parts) + "\n"
+    guide = re.search(r"(?m)^### 端末ごとの環境.*\n(?:- .*(?:\n|\Z))*", text)
+    if not guide:
+        return text.rstrip() + "\n\n## この端末の環境\n" + own
+    return (text[:guide.end()].rstrip() + "\n\n" + own + "\n" + text[guide.end():].lstrip("\n")).rstrip() + "\n"
+
+
+def update_claude_import(config_dir) -> bool:
+    """~/.claude/CLAUDE.md の、general の索引を @import する行の次に、この端末のファイルの行を置く。
+
+    書き換えたらTrue。索引か、索引を読む行が無ければ何もしない(索引を読ませるかは setup.sh と
+    人が決める)。ほかの行と、コードの中の例には触れない。
+    """
+    target = (Path.home() / ".claude" / "CLAUDE.md").resolve()   # リンクなら、リンク先を書き換える
+    if not target.is_file() or not (Path(config_dir) / "memory" / "general" / "index.md").is_file():
+        return False
+    current = target.read_text(encoding="utf-8")
+    lines, at, base, fence = [], None, "", None
+    for ln in current.splitlines(keepends=True):
+        mark = re.match(r"\s*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}(?!.*`)|~{3,})", ln)
+        if fence:
+            if mark and mark.group(1).startswith(fence) and not ln[mark.end():].strip():
+                fence = None
+        elif mark:
+            fence = mark.group(1)
+        elif at is not None and len(lines) == at + 1 \
+                and re.match(re.escape(base) + r"devices/[^/\s]+\.md\s*$", ln):
+            continue                      # 前に置いた行(索引の行のすぐ次)。下で置き直す
+        elif at is None:
+            # setup.sh と同じ見分け方。行の後ろに注記があってもよい
+            m = re.match(r"(@.*memory/general/)index\.md", ln)
+            if m:
+                at, base = len(lines), m.group(1)
+        lines.append(ln)
+    if at is None:
+        return False
+    if not lines[at].endswith("\n"):
+        lines[at] += "\n"
+    lines[at + 1:at + 1] = [f"{base}devices/{f.name}\n" for f in device_files(config_dir)]
+    new = "".join(lines)
+    if new.rstrip("\n") == current.rstrip("\n"):
+        return False
+    _replace(target, new, f".{os.getpid()}.tmp")   # sender の排他の前に動くので、一時ファイルを取り合わない
+    return True
+
+
 def update_global_agents(config_dir) -> bool:
     """memory/general/index.md を ~/.codex/AGENTS.md の管理セクションへ展開する。
 
@@ -57,10 +144,10 @@ def update_global_agents(config_dir) -> bool:
     codex_dir = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if not codex_dir.is_dir():
         return False
-    index = Path(config_dir) / "memory" / "general" / "index.md"
-    if not index.exists():
+    text = global_index_text(config_dir)
+    if text is None:
         return False
-    section = _section(index.read_text(encoding="utf-8"))
+    section = _section(text)
 
     return _write_section(codex_dir / "AGENTS.md", section)
 
@@ -89,9 +176,9 @@ def _write_section(target: Path, section: str):
     return True
 
 
-def _replace(target: Path, text: str):
+def _replace(target: Path, text: str, suffix: str = ".tmp"):
     """targetを一時ファイル経由で置き換える。権限は緩めず、書いている途中もほかの利用者に見せない。"""
-    tmp = target.with_name(target.name + ".tmp")
+    tmp = target.with_name(target.name + suffix)
     try:
         tmp.unlink(missing_ok=True)     # 残っていた一時ファイルやリンクの先へ書かない
         if target.exists():
@@ -156,8 +243,8 @@ def update_global_agy(config_dir) -> bool:
     agy_dir = Path.home() / ".gemini" / "config"
     if not agy_dir.is_dir():
         return False
-    index = Path(config_dir) / "memory" / "general" / "index.md"
-    if not index.exists():
+    text = global_index_text(config_dir)
+    if text is None:
         return False
     targets = (agy_dir / "AGENTS.md", agy_dir / "GEMINI.md")
     # 各ファイルに書ける大きさ: 上限から、中身が空の管理セクションを実際に書いたときの
@@ -166,7 +253,7 @@ def update_global_agy(config_dir) -> bool:
     for t in targets:
         current = t.read_text(encoding="utf-8") if t.exists() else ""
         caps.append(AGY_MAX_BYTES - len(_compose(current, f"{BEGIN}\n\n{END}").encode("utf-8")))
-    head, tail = _split_for_agy(index.read_text(encoding="utf-8").strip(), *caps)
+    head, tail = _split_for_agy(text.strip(), *caps)
     changed = False
     for target, part in zip(targets, (head, tail)):
         if not part.strip():
@@ -191,10 +278,10 @@ def update_global_hermes(config_dir) -> bool:
     """
     from hermes_hook_bridge import hermes_home      # ここで読む。橋渡しの不具合を、ほかの配布に広げない
     target = (Path(hermes_home(for_command=True)) / "SOUL.md").resolve()     # リンクなら、リンク先を書き換える
-    index = Path(config_dir) / "memory" / "general" / "index.md"
-    if not target.is_file() or not index.exists():
+    text = global_index_text(config_dir)
+    if not target.is_file() or text is None:
         return False
-    changed = _write_section(target, _section(index.read_text(encoding="utf-8")))
+    changed = _write_section(target, _section(text))
     n = len(target.read_text(encoding="utf-8"))
     if n > HERMES_MAX_CHARS:
         print(f"agents_sync: WARN {target} が{HERMES_MAX_CHARS}文字を超過({n}文字)。"
@@ -502,7 +589,7 @@ def register(config_dir, project_dir: str) -> None:
 
 
 def _usage():
-    sys.exit("usage: agents_sync.py [sync | register <project-dir> | list]")
+    sys.exit("usage: agents_sync.py [sync | claude-import | register <project-dir> | list]")
 
 
 if __name__ == "__main__":
@@ -518,8 +605,14 @@ if __name__ == "__main__":
             update_global_hermes(config_dir)
         except Exception as e:
             print(f"agents_sync: WARN Hermes向けの配布に失敗: {e}", file=sys.stderr)
+        try:
+            update_claude_import(config_dir)
+        except Exception as e:
+            print(f"agents_sync: WARN CLAUDE.md の更新に失敗: {e}", file=sys.stderr)
         n = update_project_agents(config_dir)
         print(f"同期完了(プロジェクト更新: {n}件)")
+    elif cmd == "claude-import" and len(sys.argv) <= 2:
+        update_claude_import(config_dir)
     elif cmd == "register" and len(sys.argv) == 3:
         register(config_dir, sys.argv[2])
     elif cmd == "list" and len(sys.argv) <= 2:

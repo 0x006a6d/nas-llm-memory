@@ -132,6 +132,7 @@ OpenAI Codex CLI のセッションも同じ経路に載る (`docs` の追補設
 
 - 収集 — sender が `~/.codex/sessions/**/rollout-*.jsonl` を走査し、未送信分をスプールに包んで送る (hook 不要。mtime 5 分未満の書きかけは次回に回す)。rollout は append-only なので**増分送信**: 送信済み行数を `~/.claude-spool/codex-sent.jsonl` に記録し、新しい完全行だけを `line_offset` 付き・8MB チャンクで送る。常駐セッションの巨大 rollout (実測 100MB 級) を成長のたびに全量再送しない
 - 蒸留 — ingest が rollout を `agent='codex'` の turns に正規化 (role は user/assistant/tool へ写像、reasoning は暗号化のため対象外、ID は行番号から決定的に生成 = 再送で重複しない)。夜間バッチはエージェントを問わず同じ facts 層に蒸留する
+- 端末ごとの環境 — NAS の `batch/config.json` に `devices` を書くと、夜間バッチが general index から端末ごとの節を `memory/general/devices/<tag>.md` に分ける。各端末は共通の index と、hostname が一致した自分のファイルだけを読む (Claude Code は `~/.claude/CLAUDE.md` の `@import`、Codex・agy・Hermes は index の中の、端末ごとの環境の案内の次に入れる)。どれとも一致しない端末は全部を読む。Muse には共通の index だけを渡す
 - 配布 — sender が general index を `~/.codex/AGENTS.md` のマーカー区切り管理セクション (`nas-memory:begin/end`) に展開する。手書き本文には触れない
 - agy (Antigravity CLI) への配布 — 同じ general index を `~/.gemini/config/AGENTS.md` と `~/.gemini/config/GEMINI.md` の管理セクションに分けて展開する (agy は1ファイルを 24,000 バイトで切り捨てるため)。`~/.gemini/config` が無い端末では何もしない
 - agy のフック — `terminal/hooks/agy_hook_bridge.py` が、Claude Code の settings.json に書いた command フックと、有効なプラグインの command フック (PreToolUse / UserPromptSubmit / Stop) を agy のフックとして動かす。agy に発言時のイベントは無いので、UserPromptSubmit は PreInvocation の 1 回目で代用する。sender が実行のたびに `~/.gemini/config/hooks.json` へ登録する (端末ごと、登録済みなら何もしない)。道具の名前と引数、会話の記録は Claude Code の形に直して渡す

@@ -16,6 +16,8 @@
   "json_retries": 2,
   "_comment_push": "false にすると、生成した index を配布 (commit と push) せず batch/index-unpublished/ に置く。",
   "push": true,
+  "_comment_devices": "general の索引から、端末ごとの環境の節を memory/general/devices/<tag>.md に分ける。tag はファイル名 (英小文字・数字・ハイフン、必須)、name は索引の見出し、hosts はその端末の hostname (どれかに一致した端末がこのファイルを読む)、access は共通の索引に残す接続先。空なら分けない。",
+  "devices": [],
   "_comment_ringi": "起案・決裁ワークフローの規程。enabled=false なら従来パイプラインのまま(移行スイッチ)。trial=true で起案モデルの並行比較(第1期試行)。trial_budget_min は試行の所要時間上限(分。超過分のモデルは見送り、04:00チェーンの欠測防止)。max_*_rounds は差し戻し往復の上限(超過は廃案)。skill_auto_execute=false は skill の施行に人間の後閲印を要する。index_delete_ratio は index改定の削除行がこの割合を超えたら上申。",
   "ringi": {
     "enabled": false,

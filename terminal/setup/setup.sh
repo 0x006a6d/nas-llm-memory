@@ -155,6 +155,8 @@ if ! grep -qE '^@.*memory/general/index\.md' "$USER_MD" 2>/dev/null; then
     printf "\n%s\n" "$IMPORT_LINE" >> "$USER_MD"
     echo "  CLAUDE.md: general index を@import"
 fi
+# この端末の環境のファイル(memory/general/devices/)の行も足す。以後は sender が毎回そろえる
+"$PY" "$CONFIG_DIR/hooks/agents_sync.py" claude-import
 
 echo "== 完了 =="
 echo "プロジェクトごとのindex注入(両エージェント統合・Codex追補§3.2)は、プロジェクトごとに"

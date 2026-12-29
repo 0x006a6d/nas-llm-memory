@@ -1542,6 +1542,12 @@ def convert_agent_settings(timeout=300):
 
 
 def main():
+    # 取り込んだ索引から端末の節が分かれていたら、間を置かずに読む行を足す
+    try:
+        if agents_sync is not None:
+            agents_sync.update_claude_import(CONFIG_DIR)
+    except Exception:
+        pass
     # この端末だけで済む登録。送信の設定や証明書が揃っていなくても行う
     register_agy_bridge()
     register_hermes_bridge()
